@@ -112,7 +112,7 @@ function Get-Sha256([string]$Path, [long]$TotalBytes = 0, [long]$OffsetBytes = 0
     finally { $hash.Dispose(); $fileStream.Dispose() }
 }
 function Get-Manifest([string]$Source) {
-    $root = [IO.Path]::GetFullPath($Source).TrimEnd('\') + '\'
+    $root = [IO.Path]::GetFullPath($Source).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
     if (-not [IO.Directory]::Exists($root)) { throw 'The source folder does not exist.' }
     $items = @(Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction Stop)
     if (@($items | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -gt 0) {
