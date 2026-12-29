@@ -93,8 +93,17 @@ media. Only one preparation, estimate, or disc test runs at a time.
 
 Media processing stays on your computer. By default, staging, outputs, logs, and
 diagnostics are under `.local/`; downloaded authoring tools are under `tools/`.
-Choose another output folder when needed. Uploaded staging files remain until
-you remove them after jobs finish. Original files are preserved.
+Choose another output folder when needed. Dropped files stay in `.local/uploads/` after queue
+removal. When idle, use **Delete unused copies from this session** on Media.
+Earlier sessions require manual cleanup with LumaBurn closed. Add files selects
+originals in place and does not add them to cleanup.
+
+USB selections use the Windows volume identifier. Reconnect the original drive
+or select a replacement explicitly. Keep the drive connected until completion.
+Custom folders use the path you entered. ISO planning uses a 4.7 GB image
+budget independently of the selected recorder. For video conversion, use an
+FFmpeg build supporting the scale filter's `reset_sar` option. Set
+`LUMABURN_FFMPEG` to a compatible executable and restart if preflight fails.
 
 LumaBurn listens on localhost and has no account or telemetry. Keep FFmpeg and
 other tools current when opening untrusted media. Tool setup downloads from the

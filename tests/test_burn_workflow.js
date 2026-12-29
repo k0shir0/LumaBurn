@@ -28,7 +28,7 @@ vm.runInContext(source.slice(0, source.indexOf('\n$("add-files").addEventListene
 vm.runInContext(source.slice(source.indexOf('$("prepare-button").addEventListener'), source.indexOf('$("cancel-job").addEventListener')), context);
 vm.runInContext(`
   state={files:[{id:'movie'}],devices:{drives:[{id:'writer',name:'DVD writer',letter:'F:',blank:true,writable:true}]}};
-  plan={can_start:true};
+  plan={can_start:true,burn:{can_start:true}};
   api=async(path,options)=>{requests.push({path,...options});return {};};
   loadState=async()=>{}; navigate=()=>{}; updateControls=()=>{};
 `, context);

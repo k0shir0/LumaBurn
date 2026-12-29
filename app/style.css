@@ -283,12 +283,6 @@ dialog::backdrop { background: #05090dcc; }
 .dialog-notice { display: flex; align-items: flex-start; gap: 9px; margin-top: 20px; padding: 13px; border: 1px solid #eac99120; background: #eac99106; border-radius: 9px; color: var(--warning); font-size: 11px; line-height: 1.8; }
 .dialog-notice .icon { width: 15px; height: 15px; margin-top: 2px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 25px; }
-.diagnostics-dialog { width: min(650px,calc(100vw - 32px)); }
-.diagnostics-dialog .panel-heading { min-height: 73px; }
-.diagnostics-dialog .panel-heading h2 { font-size: 15px; }
-.diagnostics-content { padding: 22px; }
-.diagnostics-intro { font-size: 12px; color: var(--muted); margin-bottom: 20px; }
-.diagnostics-content h3 { font-size: 10px; letter-spacing: 1px; text-transform: uppercase; font-weight: 500; color: #b7c9d3; margin: 24px 0 9px; }
 .tool-list { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
 .tool-chip { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 10px; border: 1px solid #ffffff0d; border-radius: 7px; padding: 11px; background: #ffffff03; }
 .tool-chip span { font-size: 9px; color: var(--warning); }
@@ -299,7 +293,6 @@ dialog::backdrop { background: #05090dcc; }
 .hardware-card .hardware-error { color: var(--danger); }
 .test-passed { display: flex; align-items: center; gap: 7px; color: var(--accent); }
 .test-passed .icon { width: 14px; height: 14px; }
-.hardware-card .test-limitations { color: var(--warning); font-size: 10px; line-height: 1.7; }
 .hardware-empty { font-size: 11px; color: var(--muted); padding: 13px; border: 1px dashed #ffffff14; border-radius: 7px; }
 .diagnostics-actions { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-top: 22px; }
 
@@ -363,11 +356,12 @@ summary { min-height: 44px; font-size: 12px; }
 pre { font-size: 12px; }
 .device-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: -8px 0 16px; min-height: 44px; }
 #device-refresh-status { font-size: 12px; color: var(--muted); }
+.staging-note { margin: 12px 20px; font-size: 12px; color: var(--muted); }
 .diagnostics-content { padding: 24px; }
 .diagnostics-content h2 { font-size: 15px; font-weight: 500; margin: 28px 0 12px; }
 .diagnostics-content > h2:first-child { margin-top: 0; }
 .tool-chip,.hardware-card strong { font-size: 13px; }
-.tool-chip span,.hardware-card p,.hardware-card .test-limitations,.hardware-empty { font-size: 12px; }
+.tool-chip span,.hardware-card p,.hardware-empty { font-size: 12px; }
 .hardware-card { padding: 16px; }
 .help-content { padding: 28px; }
 .help-content h2 { font-size: 18px; font-weight: 500; margin: 26px 0 12px; }

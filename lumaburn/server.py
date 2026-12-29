@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 import webbrowser
 
@@ -28,6 +28,9 @@ LOCK = threading.RLock()
 FILE_ADMISSION_LOCK = threading.Lock()
 PICKER_LOCK = threading.Lock()
 DEVICE_READY = threading.Condition(LOCK)
+QUEUE_REVISION = secrets.randbits(48)
+LAST_POLL = time.monotonic()
+RETIRED_UPLOADS = {}
 FILES: dict[str, dict] = {}
 DEVICES = {"drives": [], "volumes": [], "events": []}
 CURRENT_JOB = None
@@ -52,6 +55,8 @@ def start_tool_setup():
 
 
 def prepare_tools():
+    global QUEUE_REVISION
+
     def update(**changes):
         with LOCK:
             TOOL_SETUP.update(changes)
@@ -69,9 +74,13 @@ def prepare_tools():
                 if FILES.get(record["id"]) is record:
                     record.pop("error", None)
                     record.update(metadata)
+                    QUEUE_REVISION += 1
         update(state="completed", message="Media tools are ready.", progress=100)
     except Exception as exc:
         update(state="failed", message=f"Tool setup could not finish. {exc}", progress=None)
+    finally:
+        media.tools_status.cache_clear()
+        media.ffmpeg_features.cache_clear()
 
 
 def native(action: str, request: dict | None = None, job=None, timeout=60) -> dict:
@@ -138,7 +147,7 @@ def native(action: str, request: dict | None = None, job=None, timeout=60) -> di
         config.unlink(missing_ok=True)
 
 
-def refresh_devices(allow_active_job=False):
+def refresh_devices(allow_active_job=False, diagnostics=False):
     global DEVICES, REFRESHING
     with LOCK:
         if REFRESHING:
@@ -149,7 +158,7 @@ def refresh_devices(allow_active_job=False):
             return False
         REFRESHING = True
     try:
-        detected = native("inspect", timeout=30)
+        detected = native("inspect", {"diagnostics": diagnostics}, timeout=30)
         with LOCK:
             DEVICES = {key: detected.get(key, []) for key in ["drives", "volumes", "events"]}
     except Exception as exc:
@@ -165,12 +174,14 @@ def refresh_devices(allow_active_job=False):
 def monitor_devices(stop):
     """Detect attachment/media changes while idle; never inspect during a running job."""
     while not stop.is_set():
-        refresh_devices()
+        if time.monotonic() - LAST_POLL < 3 * DEVICE_REFRESH_SECONDS:
+            refresh_devices()
         if stop.wait(DEVICE_REFRESH_SECONDS):
             break
 
 
-def add_file(path: Path, uploaded=False):
+def add_file(path: Path, uploaded=False, upload_id=None):
+    global QUEUE_REVISION
     with FILE_ADMISSION_LOCK:
         with LOCK:
             if TOOL_SETUP["state"] == "running":
@@ -178,28 +189,68 @@ def add_file(path: Path, uploaded=False):
         path = path.resolve(strict=True)
         if not path.is_file():
             raise ValueError("Only regular files can be added.")
+        stamp = media.identity(path.stat())
         record = media.probe(path)
-        record.update(id=uuid.uuid4().hex, path=str(path), uploaded=uploaded)
+        if media.identity(path.stat()) != stamp:
+            raise ValueError("Source changed during inspection. Add it again.")
+        record.update(id=upload_id or uuid.uuid4().hex, path=str(path), uploaded=uploaded, identity=stamp)
         with LOCK:
+            if record["id"] in FILES:
+                raise ValueError("This transfer was already added.")
             FILES[record["id"]] = record
+            QUEUE_REVISION += 1
     return public_file(record)
 
 
 def public_file(file):
-    return {k: v for k, v in file.items() if k not in {"path", "uploaded"}}
+    return {k: v for k, v in file.items() if k not in {"path", "uploaded", "identity"}}
 
 
-def snapshot():
+def snapshot(revision=None, details=False):
+    global LAST_POLL
     with LOCK:
-        result = {"files": [public_file(f) for f in FILES.values()], "devices": copy.deepcopy(DEVICES), "tools": media.tools_status(), "job": copy.deepcopy(CURRENT_JOB.data) if CURRENT_JOB else None, "compression": copy.deepcopy(COMPRESSION_TASK.data) if COMPRESSION_TASK else None, "testing": TESTING, "presets": media.PRESETS, "default_output": DEFAULT_OUTPUT, "session_token": TOKEN, "refreshing": REFRESHING, "device_refresh_seconds": DEVICE_REFRESH_SECONDS}
-        result["setup"] = TOOL_SETUP.copy()
-    diagnostics = LOCAL / "drive-test.json"
-    if diagnostics.is_file():
-        try:
-            result["diagnostics"] = json.loads(diagnostics.read_text(encoding="utf-8-sig"))
-        except ValueError:
-            pass
+        LAST_POLL = time.monotonic()
+        # Devices and native results are replaced as a unit. Copy mutable lists
+        # and queue records here, then project public fields outside the lock.
+        records = None if revision == str(QUEUE_REVISION) else [f.copy() for f in FILES.values()]
+        job = None
+        if CURRENT_JOB:
+            job = {k: v for k, v in CURRENT_JOB.data.items()
+                   if details or k not in {"verification", "native_result", "completed_files"}}
+            job["logs"] = list(job["logs"])
+            if details:
+                job["completed_files"] = list(job.get("completed_files", []))
+        result = {"queue_revision": QUEUE_REVISION, "devices": DEVICES, "job": job,
+                  "compression": COMPRESSION_TASK.data.copy() if COMPRESSION_TASK else None,
+                  "testing": TESTING, "presets": media.PRESETS, "default_output": DEFAULT_OUTPUT,
+                  "session_token": TOKEN, "refreshing": REFRESHING, "setup": TOOL_SETUP.copy(),
+                  "device_refresh_seconds": DEVICE_REFRESH_SECONDS, "retired_uploads": len(RETIRED_UPLOADS)}
+    if records is not None:
+        result["files"] = [public_file(f) for f in records]
+    result["tools"] = media.tools_status()
     return result
+
+
+def cleanup_uploads():
+    # Only files retired from this session's upload queue are eligible. Never
+    # traverse a staging tree or delete a path supplied by the client.
+    removed = 0
+    with FILE_ADMISSION_LOCK, LOCK:
+        require_idle()
+        referenced = {Path(record["path"]) for record in FILES.values()}
+        for path, stamp in list(RETIRED_UPLOADS.items()):
+            if path in referenced or path.parent.parent != LOCAL / "uploads":
+                continue
+            if path.resolve() != path or not path.is_file() or media.identity(path.stat()) != stamp:
+                continue
+            path.unlink()
+            del RETIRED_UPLOADS[path]
+            removed += 1
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass  # Leave unrelated files alone.
+    return removed
 
 
 def selected_files(request):
@@ -213,6 +264,16 @@ def selected_files(request):
             return [dict(FILES[i]) for i in identifiers]
         except KeyError:
             raise ValueError("A selected file is no longer in the queue.") from None
+
+
+def validate_usb(destination, volume_id, devices):
+    if volume_id and destination == destination.parent and destination.drive:
+        for volume in devices.get("volumes", []):
+            if (volume.get("letter") == destination.drive.upper() and volume.get("volume_id") == volume_id
+                    and volume.get("is_usb") and not volume.get("is_system") and volume.get("read_only") is False
+                    and volume.get("filesystem") and volume.get("drive_type") in (2, 3)):
+                return
+    raise ValueError("Selected USB volume changed or is unavailable. Reconnect it or reselect the drive.")
 
 
 class Job:
@@ -234,6 +295,11 @@ class Job:
                 self.last_progress = max(self.last_progress, min(ceiling, changes["progress"]))
                 changes["progress"] = self.last_progress
             self.data.update(changes)
+
+    def record_output(self, name):
+        with LOCK:
+            self.data.setdefault("completed_files", []).append(name)
+            self.data["completed_count"] = len(self.data["completed_files"])
 
     def log(self, message):
         if message:
@@ -259,13 +325,20 @@ class Job:
                 raise ValueError(" ".join(plan["errors"]))
             destination = Path(self.request.get("output_dir") or DEFAULT_OUTPUT).expanduser().resolve()
             # Every job gets a new folder. No source or previous output is overwritten.
+            protected = [ROOT / "app", ROOT / "native", ROOT / "lumaburn", ROOT / "scripts", ROOT / ".git", ROOT / ".agents", ROOT / ".codex"]
+            if any(destination == p or p in destination.parents for p in protected):
+                raise ValueError("Choose a media output folder outside application source folders.")
+            if self.request.get("volume_id") is not None:
+                # Refresh after planning and before any destination directories exist.
+                if not refresh_devices(allow_active_job=True):
+                    raise ValueError("Unable to confirm USB destination. Reselect the drive.")
+                with LOCK:
+                    devices = DEVICES
+                validate_usb(destination, self.request["volume_id"], devices)
             if not destination.exists():
                 destination.mkdir(parents=True)
             if not destination.is_dir():
                 raise ValueError("The output location must be a folder.")
-            protected = [ROOT / "app", ROOT / "native", ROOT / "lumaburn", ROOT / "scripts", ROOT / ".git", ROOT / ".agents", ROOT / ".codex"]
-            if any(destination == p or p in destination.parents for p in protected):
-                raise ValueError("Choose a media output folder outside application source folders.")
             multiplier = 3 if self.request["preset"] == "dvd-video" else 2 if self.request["preset"] == "data-disc" else 1.1
             required = int(plan["estimated_bytes"] * multiplier + 64 * 1024 * 1024)
             if shutil.disk_usage(destination).free < required:
@@ -304,7 +377,7 @@ class Job:
                     self.update(phase="imaging", progress=None, message="Creating an ISO image")
                     disc_request["output_path"] = str(output / "LumaBurn.iso")
                     result = native("image", disc_request, job=self)
-                    self.update(image_path=disc_request["output_path"])
+                    self.update(image_path=disc_request["output_path"], image_sha256=result.get("sha256"))
             if volume and volume.get("filesystem", "").upper() == "FAT32" and any(p.stat().st_size >= 4_294_967_296 for p in output.rglob("*") if p.is_file()):
                 raise ValueError("An output exceeds FAT32's file-size limit. Use exFAT or NTFS.")
             with LOCK:
@@ -412,10 +485,15 @@ class Handler(BaseHTTPRequestHandler):
             self.validate()
             path = urlsplit(self.path).path
             if path == "/api/state":
-                self.json(snapshot())
+                query = parse_qs(urlsplit(self.path).query)
+                self.json(snapshot(query.get("revision", [None])[0], query.get("details") == ["1"]))
             elif path == "/api/diagnostics":
-                current = snapshot()
-                self.json({"devices": current["devices"], "test": current.get("diagnostics")})
+                self.json({"devices": DEVICES})
+            elif path.startswith("/api/uploads/"):
+                upload_id = uuid.UUID(path.rsplit("/", 1)[1]).hex
+                with LOCK:
+                    committed = bool(FILES.get(upload_id, {}).get("uploaded"))
+                self.json({"committed": committed})
             elif path == "/docs/help":
                 self.send_bytes((ROOT / "README.md").read_bytes(), "text/plain; charset=utf-8")
             elif path in {"/", "/index.html", "/style.css", "/app.js"}:
@@ -438,7 +516,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.upload()
                 return
             request = self.read_json()
-            if path == "/api/refresh":
+            if path == "/api/cleanup":
+                self.json({"removed": cleanup_uploads()})
+            elif path == "/api/diagnostics":
+                if not refresh_devices(diagnostics=True):
+                    raise ValueError("Wait for the current operation before inspecting the system.")
+                self.json({"devices": DEVICES})
+            elif path == "/api/refresh":
+                media.tools_status.cache_clear()
+                media.ffmpeg_features.cache_clear()
                 threading.Thread(target=refresh_devices, daemon=True).start()
                 self.json({"ok": True})
             elif path == "/api/setup":
@@ -517,9 +603,11 @@ class Handler(BaseHTTPRequestHandler):
                 request.setdefault("action", "prepare")
                 request.setdefault("preset", "dvd-video")
                 files = selected_files(request)
+                plan = media.make_plan(request, files, DEVICES)
                 with LOCK:
                     require_idle()
-                    plan = media.make_plan(request, files, DEVICES)
+                    if files != selected_files(request):
+                        raise ValueError("The queue changed. Check the selection and retry.")
                     if not plan["can_start"]:
                         raise ValueError(" ".join(plan["errors"]))
                     CURRENT_JOB = Job(request, files)
@@ -551,6 +639,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"error": "Not found"}, 404)
         except PermissionError as exc:
             self.json({"error": str(exc)}, 403)
+        except (BrokenPipeError, ConnectionResetError):
+            # The client can reconcile a committed upload by its transfer ID.
+            return
         except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             self.json({"error": str(exc)}, 400)
 
@@ -559,12 +650,22 @@ class Handler(BaseHTTPRequestHandler):
         if size <= 0 or size > 100_000_000_000:
             raise ValueError("Select a nonempty file smaller than 100 GB.")
         name = media.clean_name(unquote(self.headers.get("X-File-Name", "media")))
+        upload_id = self.headers.get("X-Upload-Id")
+        if upload_id:
+            upload_id = uuid.UUID(upload_id).hex
+            with LOCK:
+                existing = FILES.get(upload_id)
+            if existing:
+                if not existing["uploaded"] or existing["name"] != name or existing["size"] != size:
+                    raise ValueError("The upload ID belongs to another file.")
+                self.json({"file": public_file(existing)}, 200)
+                return
         staging = LOCAL / "uploads" / uuid.uuid4().hex
         staging.mkdir(parents=True)
         file = staging / name
-        if shutil.disk_usage(staging).free < size + 64 * 1024 * 1024:
-            raise ValueError("Not enough staging space. Use Add files to select originals without copying them.")
         try:
+            if shutil.disk_usage(staging).free < size + 64 * 1024 * 1024:
+                raise ValueError("Not enough staging space. Use Add files to select originals without copying them.")
             self.connection.settimeout(60)
             remaining = size
             with file.open("xb") as output:
@@ -574,12 +675,16 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("The file transfer was interrupted.")
                     output.write(block)
                     remaining -= len(block)
-            self.json({"file": add_file(file, uploaded=True)}, 201)
+            record = add_file(file, uploaded=True, upload_id=upload_id)
         except Exception:
             file.unlink(missing_ok=True)
+            staging.rmdir()
             raise
+        # A lost response cannot roll back ownership of an admitted file.
+        self.json({"file": record}, 201)
 
     def do_DELETE(self):
+        global QUEUE_REVISION
         try:
             self.validate(mutation=True)
             path = urlsplit(self.path).path
@@ -588,6 +693,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with LOCK:
                 removed = FILES.pop(path.rsplit("/", 1)[1], None)
+                if removed:
+                    QUEUE_REVISION += 1
+                    if removed.get("uploaded"):
+                        RETIRED_UPLOADS[Path(removed["path"])] = removed["identity"]
             if not removed:
                 raise ValueError("File not found.")
             # Uploaded source data is retained for immutable running job snapshots.

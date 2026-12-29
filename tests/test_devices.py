@@ -13,6 +13,7 @@ from lumaburn import server
 
 class DeviceTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(server, "LAST_POLL", server.time.monotonic()))
         self.original = (server.REFRESHING, server.CURRENT_JOB, copy.deepcopy(server.DEVICES))
         server.REFRESHING = False
         server.CURRENT_JOB = None

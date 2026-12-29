@@ -16,7 +16,7 @@ class BurnPipelineTests(unittest.TestCase):
             source = Path(folder) / "movie.mkv"
             source.write_bytes(b"source")
             file = {"id": "movie", "name": source.name, "path": str(source), "size": 6, "duration": 3, "video": True, "audio": True}
-            devices = {"drives": [{"id": "writer", "blank": True, "writable": True, "physical_media_type": 10}], "volumes": []}
+            devices = {"drives": [{"id": "writer", "blank": True, "writable": True, "capacity_bytes": media.DVD_BYTES, "physical_media_type": 10}], "volumes": []}
             request = {"preset": "dvd-video", "action": action, "recorder_id": "writer", "output_dir": folder}
             job = server.Job(request, [file])
 
@@ -28,7 +28,7 @@ class BurnPipelineTests(unittest.TestCase):
                 (disc / "VIDEO_TS" / "VIDEO_TS.IFO").write_bytes(b"authored")
                 return disc
 
-            with patch("lumaburn.server.DEVICES", devices), patch("lumaburn.server.REFRESHING", False), patch("lumaburn.server.refresh_devices"), patch("lumaburn.media.tool_path", return_value="tool"), patch("lumaburn.media.encode_files", side_effect=encode), patch("lumaburn.server.native", return_value=result) as native:
+            with patch("lumaburn.media.check_encoder"), patch("lumaburn.server.DEVICES", devices), patch("lumaburn.server.REFRESHING", False), patch("lumaburn.server.refresh_devices"), patch("lumaburn.media.tool_path", return_value="tool"), patch("lumaburn.media.encode_files", side_effect=encode), patch("lumaburn.server.native", return_value=result) as native:
                 job.run()
                 self.assertEqual(native.call_args.args[0], "burn" if action == "burn" else "image")
                 self.assertTrue(native.call_args.args[1]["dvd_video"])
@@ -80,6 +80,7 @@ class BurnPipelineTests(unittest.TestCase):
                     job.run()
                     self.assertEqual(job.data["state"], "failed")
                     self.assertIn("application source folders", job.data["error"])
+                    self.assertFalse((server.ROOT / protected).exists())
 
     def test_file_output_cannot_claim_a_disc_burn(self):
         for preset in ["usb-original", "usb-compatible", "mp3"]:

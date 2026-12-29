@@ -23,13 +23,16 @@ Run from the repository root:
 python -m unittest discover -s tests -p "test_*.py" -v
 node tests/test_devices.js
 node tests/test_burn_workflow.js
+python tests/smoke.py --portable
 python tests/smoke.py
 node --check app/app.js
 git diff --check
 ```
 
 The unit and Node checks use temporary directories and mocks and never write to a
-physical disc. `tests/smoke.py` needs FFmpeg, FFprobe, and dvdauthor; it creates
+physical disc. Use `--portable` for copies and available conversions without
+DVD tooling, or `--skip-iso` to include DVD authoring without IMAPI.
+The full `tests/smoke.py` needs FFmpeg, FFprobe, and dvdauthor; it creates
 disposable synthetic media under ignored `.local/`, converts NTSC/PAL video DVDs,
 MP4, and MP3, and verifies exact file copies. It does not write to a disc.
 

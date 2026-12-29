@@ -14,6 +14,9 @@ class PlannerTests(unittest.TestCase):
         self.devices = {"drives": [{"id": "drive", "blank": True, "writable": True, "physical_media_type": 10, "capacity_bytes": 4_706_074_624}], "volumes": []}
         self.tools = patch("lumaburn.media.tool_path", return_value="fake-tool.exe")
         self.tools.start()
+        encoder = patch("lumaburn.media.check_encoder")
+        encoder.start()
+        self.addCleanup(encoder.stop)
         self.addCleanup(self.tools.stop)
 
     def plan(self, preset="dvd-video", files=None, **kwargs):
