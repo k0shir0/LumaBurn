@@ -1,18 +1,17 @@
 """Bounded, sample-based archive estimates. Source files are opened read-only."""
 from __future__ import annotations
 
-from collections import defaultdict
 import hashlib
 import lzma
 import os
-from pathlib import Path
 import stat
 import subprocess
 import tempfile
 import time
+from collections import defaultdict
+from pathlib import Path
 
 from .media import Cancelled
-
 
 MAX_SAMPLE_BYTES = 24 * 1024 * 1024
 MAX_FILE_SAMPLE_BYTES = 512 * 1024

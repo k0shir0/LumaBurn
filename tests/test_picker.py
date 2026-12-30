@@ -1,10 +1,10 @@
 """Picker concurrency and cleanup without opening Windows dialogs."""
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 import subprocess
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -20,17 +20,19 @@ class PickerTests(unittest.TestCase):
             self.assertTrue(finish.wait(3))
             return subprocess.CompletedProcess([], 0, '{"paths": []}', '')
 
-        with patch.object(server.subprocess, 'run', side_effect=dialog) as run:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                first = pool.submit(server.picker, 'pick-files')
-                try:
-                    self.assertTrue(opened.wait(3))
-                    with self.assertRaisesRegex(ValueError, 'already open'):
-                        server.picker('pick-folder')
-                    self.assertEqual(run.call_count, 1)
-                finally:
-                    finish.set()
-                self.assertEqual(first.result(), {'paths': []})
+        with (
+            patch.object(server.subprocess, 'run', side_effect=dialog) as run,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            first = pool.submit(server.picker, 'pick-files')
+            try:
+                self.assertTrue(opened.wait(3))
+                with self.assertRaisesRegex(ValueError, 'already open'):
+                    server.picker('pick-folder')
+                self.assertEqual(run.call_count, 1)
+            finally:
+                finish.set()
+            self.assertEqual(first.result(), {'paths': []})
 
     def test_cancel_releases_picker(self):
         with patch.object(server.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '{"paths": []}', '')):

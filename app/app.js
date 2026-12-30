@@ -43,7 +43,7 @@ let lastAnnouncedJob = "";
 let burnRequest = null;
 let burnReturnFocus = null;
 let pollInFlight = false;
-let inspectDetailsLoaded = false;
+let selectedVolumeId = null;
 const excludedFiles = new Set();
 let testResult = null;
 
@@ -151,7 +151,7 @@ function usbVolumes() {
   return orderedDevices(state?.devices?.volumes || []).filter((volume) =>
     (volume.is_usb === true || (volume.is_usb === undefined && Number(volume.drive_type) === 2))
     && [2, 3].includes(Number(volume.drive_type))
-    && volume.is_system !== true && volume.read_only === false
+    && volume.volume_id && volume.is_system !== true && volume.read_only === false
     && /^[A-Za-z]:$/.test(volume.letter || "") && Boolean(volume.filesystem)
     && Number(volume.capacity_bytes) > 0 && volume.free_bytes !== null && volume.free_bytes !== undefined);
 }
@@ -167,7 +167,7 @@ function volumeName(volume) {
 }
 
 function destinationUnavailable() {
-  return !isDisc() && !outputEdited && manualUSB !== null && !usbVolumes().some((volume) => volume.letter === manualUSB);
+  return !isDisc() && !outputEdited && manualUSB !== null && !usbVolumes().some((volume) => volume.letter === manualUSB && volume.volume_id === selectedVolumeId);
 }
 
 function renderDestination() {
@@ -175,20 +175,25 @@ function renderDestination() {
   const previous = $("output-dir").value;
   if (!outputEdited && !activeJob()) {
     const selected = volumes.find((volume) => volume.letter === manualUSB) || volumes[0];
+    if (!isDisc() && !manualUSB && selected) {
+      manualUSB = selected.letter;
+      manualUSBName = selected.label;
+      selectedVolumeId = selected.volume_id;
+    }
     $("output-dir").value = !isDisc() && manualUSB ? `${manualUSB}\\`
       : !isDisc() && selected ? volumeRoot(selected) : state?.default_output || previous;
   }
   const currentPath = $("output-dir").value.trim().replaceAll("/", "\\").toUpperCase();
   const selected = !outputEdited && volumes.find((volume) => currentPath === volumeRoot(volume));
   const unavailable = destinationUnavailable();
-  const signature = JSON.stringify([volumes.map((volume) => [volume.letter, volume.label, volume.free_bytes]), manualUSB, manualUSBName, unavailable]);
+  const signature = JSON.stringify([volumes.map((volume) => [volume.letter, volume.volume_id, volume.label, volume.free_bytes]), manualUSB, manualUSBName, unavailable]);
   if ($("usb-target").dataset.devices !== signature) {
     $("usb-target").dataset.devices = signature;
     $("usb-target").replaceChildren(new Option("Custom folder", ""));
     for (const volume of volumes) $("usb-target").append(new Option(`${volumeName(volume)} · ${bytes(volume.free_bytes)} free`, volume.letter));
-    if (unavailable) $("usb-target").append(new Option(`${volumeName({letter: manualUSB, label: manualUSBName})} · Unavailable`, manualUSB));
+    if (unavailable) $("usb-target").append(new Option(`${volumeName({letter: manualUSB, label: manualUSBName})} · Unavailable`, "unavailable"));
   }
-  $("usb-target").value = unavailable ? manualUSB : selected?.letter || "";
+  $("usb-target").value = unavailable ? "unavailable" : selected?.letter || "";
   $("usb-target-hint").textContent = unavailable ? "Selected USB drive is unavailable or read only. Reconnect it or choose another destination before preparing files."
     : selected ? `${selected.filesystem} · ${bytes(selected.free_bytes)} free. A project folder is created on this drive.`
     : volumes.length ? "Choose a detected USB drive or enter a folder below."
@@ -201,6 +206,7 @@ function requestBody() {
     preset: preset(),
     file_ids: selectedFiles().map((file) => file.id),
     recorder_id: isDisc() && selectedRecorder() ? $("recorder").value : null,
+    volume_id: !isDisc() && !outputEdited && manualUSB ? selectedVolumeId : null,
     output_dir: $("output-dir").value.trim(),
     standard: $("standard").value,
     quality: $("quality").value,
@@ -257,11 +263,13 @@ function updateControls() {
   const locked = busyCount > 0 || uploading || Boolean(activeJob()) || settingUp();
   const empty = !selectedFiles().length;
   const validLabel = !isDisc() || /^[A-Za-z0-9 _-]{1,32}$/.test($("disc-label").value.trim());
-  const valid = online && !locked && !activeCompression() && !state?.testing && !planning && !empty && validLabel && !destinationUnavailable() && plan?.can_start === true;
+  const valid = online && !locked && !activeCompression() && !state?.testing && !planning && !empty && validLabel && !destinationUnavailable();
   const drive = selectedRecorder();
-  $("prepare-button").disabled = !valid;
+  $("prepare-button").disabled = !valid || !plan?.can_start;
   $("burn-button").hidden = !isDisc();
-  $("burn-button").disabled = !valid || !drive?.blank || !drive?.writable || Boolean(drive?.write_protected);
+  $("burn-button").disabled = !valid || !plan?.burn?.can_start || !drive?.blank || !drive?.writable || Boolean(drive?.write_protected);
+  $("cleanup").hidden = !state?.retired_uploads;
+  $("cleanup").disabled = locked || !online || Boolean(activeCompression()) || Boolean(state?.testing);
   $("add-files").disabled = locked || !online;
   $("pick-folder").disabled = locked || !online;
   $("refresh-button").disabled = locked || !online || Boolean(state?.refreshing);
@@ -445,12 +453,17 @@ function renderPlan() {
   $("capacity-track").setAttribute("aria-valuetext", hasEstimate ? `${bytes(estimated)}${capacity > 0 ? " of " + bytes(capacity) : " estimated"}` : "Add files to estimate space");
   $("capacity-track").classList.toggle("over-capacity", hasEstimate && capacity > 0 && estimated > capacity);
   $("capacity-track").hidden = !isDisc() && !capacity;
-  $("capacity-title").textContent = isDisc() ? "Estimated disc capacity" : "Estimated output size";
+  $("capacity-title").textContent = isDisc() ? "Estimated ISO capacity" : "Estimated output size";
   $("capacity-text").textContent = hasEstimate
     ? `${bytes(estimated)} estimated${capacity > 0 ? " / " + bytes(capacity) + " available" : " output size"}${plan.video_bitrate ? " · " + (Number(plan.video_bitrate) / 1000000).toFixed(1) + " Mbps video" : ""}`
     : "Add your files to see the estimated space.";
   const errors = Array.isArray(plan?.errors) ? plan.errors : [];
-  const notes = Array.isArray(plan?.notes) ? plan.notes : [];
+  const notes = [...(plan?.notes || [])];
+  if (plan?.burn && selectedRecorder()) {
+    const burn = plan.burn;
+    notes.push(burn.can_start ? `Burn · ${bytes(burn.estimated_bytes)} of ${bytes(burn.capacity_bytes)} available`
+      : "Burn unavailable · " + burn.errors.join(" "));
+  }
   $("plan-feedback").replaceChildren();
   $("plan-feedback").hidden = !errors.length && !notes.length;
   $("plan-feedback").classList.toggle("has-errors", errors.length > 0);
@@ -513,6 +526,11 @@ function renderJob() {
   $("job-error").textContent = job.error || "";
   $("job-output").hidden = !job.output_dir;
   $("job-output-path").textContent = job.output_dir || "";
+  if ($("job-evidence").dataset.job !== job.id) {
+    $("job-evidence").dataset.job = job.id;
+    $("job-evidence").textContent = "";
+  }
+  $("load-evidence").hidden = Boolean(activeJob());
   $("job-logs").textContent = (job.logs || []).map((log) => typeof log === "string" ? log : JSON.stringify(log)).join("\n") || "No activity logged yet.";
   const protectedPhase = discWriteProtected(job);
   $("cancel-job").hidden = !activeJob();
@@ -528,9 +546,9 @@ function renderJob() {
 
 function renderDiagnostics() {
   $("diagnostics-tools").replaceChildren();
-  for (const name of ["ffmpeg", "ffprobe", "dvdauthor", "7z", "winrar"]) {
+  for (const name of ["ffmpeg", "ffprobe", "dvdauthor", "7z", "7zFM", "rar", "WinRAR"]) {
     const chip = node("div", "tool-chip");
-    chip.append(node("strong", "", name === "7z" ? "7-Zip" : name === "winrar" ? "WinRAR" : name));
+    chip.append(node("strong", "", ({ "7z": "7-Zip CLI", "7zFM": "7-Zip GUI", rar: "RAR CLI" })[name] || name));
     chip.append(node("span", state?.tools?.[name] ? "available" : "", state?.tools?.[name] ? "Available" : "Missing"));
     $("diagnostics-tools").append(chip);
   }
@@ -553,31 +571,11 @@ function renderDiagnostics() {
     card.append(node("p", "", [volume.is_system ? "System drive" : Number(volume.drive_type) === 5 ? "Optical" : volume.is_usb === true || (volume.is_usb === undefined && Number(volume.drive_type) === 2) ? "USB" : "Internal storage", volume.read_only ? "Read only" : null, volume.filesystem || "Unknown filesystem", `${bytes(volume.free_bytes)} free / ${bytes(volume.capacity_bytes)}`].filter(Boolean).join(" · ")));
     $("diagnostics-volumes").append(card);
   }
-  const test = state?.diagnostics;
-  $("diagnostics-test").hidden = !test;
-  $("drive-test-result").replaceChildren();
-  if (test) {
-    const passed = test.burned === true && test.verified === true;
-    const card = node("div", "hardware-card");
-    const title = node("strong", passed ? "test-passed" : "", passed ? "Write and readback passed" : "Drive test recorded");
-    if (passed) title.prepend(icons("check"));
-    card.append(title);
-    const details = [test.drive];
-    if (Array.isArray(test.sha256)) {
-      details.push(`${test.sha256.length} ${test.sha256.length === 1 ? "file" : "files"} checked`);
-      details.push(bytes(test.sha256.reduce((total, file) => total + (Number(file.bytes) || 0), 0)));
-    }
-    if (test.elapsed_seconds !== null && test.elapsed_seconds !== undefined && Number.isFinite(Number(test.elapsed_seconds))) details.push(`${Number(test.elapsed_seconds).toFixed(1)} seconds`);
-    card.append(node("p", "", details.filter(Boolean).join(" · ")));
-    if (Array.isArray(test.limitations)) card.append(node("p", "test-limitations", test.limitations.join(". ") + "."));
-    $("drive-test-result").append(card);
-    if (!inspectDetailsLoaded) $("diagnostics-details").textContent = JSON.stringify(test, null, 2);
-  }
 }
 
 function renderCompression() {
   const tools = state?.tools || {};
-  const engines = [tools["7z"] ? ["7z", "7-Zip · maximum"] : null, tools.winrar ? ["winrar", "WinRAR · best"] : null, ["lzma", "Built-in LZMA · maximum"]].filter(Boolean);
+  const engines = [tools["7z"] ? ["7z", "7-Zip · maximum"] : null, tools.rar ? ["winrar", "WinRAR · best"] : null, ["lzma", "Built-in LZMA · maximum"]].filter(Boolean);
   const signature = JSON.stringify(engines);
   if ($("compression-engine").dataset.tools !== signature) {
     const previous = $("compression-engine").dataset.tools ? $("compression-engine").value : null;
@@ -585,9 +583,9 @@ function renderCompression() {
     $("compression-engine").replaceChildren(...engines.map(([value, name]) => new Option(name, value)));
     $("compression-engine").value = engines.some(([value]) => value === previous) ? previous : engines[0][0];
   }
-  $("open-7z").hidden = !tools["7z"];
-  $("open-winrar").hidden = !tools.winrar;
-  $("archiver-actions").hidden = !tools["7z"] && !tools.winrar;
+  $("open-7z").hidden = !tools["7zFM"];
+  $("open-winrar").hidden = !tools.WinRAR;
+  $("archiver-actions").hidden = !tools["7zFM"] && !tools.WinRAR;
   const estimate = state?.compression;
   $("compression-result").hidden = !estimate;
   $("cancel-compression").hidden = !activeCompression();
@@ -660,12 +658,17 @@ async function runTests() {
 }
 
 function applyState(result) {
-  if (!result || !Array.isArray(result.files)) return;
+  if (!result) return;
+  const hasQueue = Array.isArray(result.files);
+  if (!hasQueue) {
+    if (result.queue_revision !== state?.queue_revision) return;
+    result.files = state.files;
+  }
   const hadJob = Boolean(activeJob());
   const wasSettingUp = settingUp();
   state = result;
   setConnection(true);
-  const filesChanged = renderFiles();
+  const filesChanged = hasQueue && renderFiles();
   const oldDevices = deviceSignature;
   const destinationChanged = renderDevices();
   renderDependencies();
@@ -677,7 +680,8 @@ function applyState(result) {
 
 async function loadState() {
   const version = mutationVersion;
-  const result = await api("/api/state");
+  const revision = state?.queue_revision;
+  const result = await api(revision == null ? "/api/state" : `/api/state?revision=${revision}`);
   if (version === mutationVersion) applyState(result);
   return result;
 }
@@ -709,11 +713,12 @@ function pickFiles() {
   });
 }
 
-function uploadFile(file, index, count) {
+function uploadFile(file, index, count, uploadId) {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open("POST", "/api/upload");
     request.setRequestHeader("X-Luma-Token", state.session_token);
+    request.setRequestHeader("X-Upload-Id", uploadId);
     request.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
     request.setRequestHeader("Content-Type", "application/octet-stream");
     $("upload-text").textContent = `Adding ${file.name}${count > 1 ? ` (${index + 1} of ${count})` : ""}`;
@@ -748,8 +753,18 @@ async function uploadFiles(files) {
   updateControls();
   try {
     for (let index = 0; index < files.length; index += 1) {
-      await uploadFile(files[index], index, files.length);
-      await loadState();
+      const id = crypto.randomUUID();
+      try {
+        await uploadFile(files[index], index, files.length, id);
+      } catch (error) {
+        // The server may still be inspecting the upload after losing the response.
+        for (let attempt = 0; ; attempt += 1) {
+          const result = await api(`/api/uploads/${id}`).catch(() => null);
+          if (result?.committed) break;
+          if (!result?.pending || attempt >= 60) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+      }
     }
     announce(`${files.length} ${files.length === 1 ? "file" : "files"} added to your project.`);
   } catch (error) { showError(error); }
@@ -773,6 +788,18 @@ async function startJob(actionName, body) {
 }
 
 $("add-files").addEventListener("click", pickFiles);
+$("load-evidence").addEventListener("click", () => action(async () => {
+  const { job } = await api(`/api/state?revision=${state.queue_revision}&details=1`);
+  if (job && job.id === state.job?.id) {
+    const { completed_files, image_sha256, verification, native_result } = job;
+    $("job-evidence").textContent = JSON.stringify({ completed_files, image_sha256, verification, native_result }, null, 2);
+  }
+}));
+$("cleanup").addEventListener("click", () => action(async () => {
+  const result = await api("/api/cleanup", { method: "POST" });
+  await loadState();
+  announce(`Removed ${result.removed} unused staging copies.`);
+}));
 $("retry-setup").addEventListener("click", () => action(async () => {
   mutationVersion += 1;
   applyState(await api("/api/setup", { method: "POST" }));
@@ -837,7 +864,10 @@ $("refresh-button").addEventListener("click", () => action(async () => {
 document.querySelectorAll('input[name="preset"]').forEach((radio) => radio.addEventListener("change", () => { renderFormat(); schedulePlan(); }));
 $("recorder").addEventListener("change", () => { manualRecorder = $("recorder").value; manualRecorderName = selectedRecorder()?.name || ""; renderDevices(); schedulePlan(); });
 $("usb-target").addEventListener("change", () => {
+  if ($("usb-target").value === "unavailable") return;
   manualUSB = $("usb-target").value || null;
+  if (!manualUSB) $("output-dir").value = state.default_output;
+  selectedVolumeId = usbVolumes().find((volume) => volume.letter === manualUSB)?.volume_id || null;
   manualUSBName = usbVolumes().find((volume) => volume.letter === manualUSB)?.label || "";
   outputEdited = manualUSB === null;
   renderDestination();
@@ -866,7 +896,7 @@ $("pick-folder").addEventListener("click", () => action(async () => {
 $("prepare-button").addEventListener("click", () => startJob("prepare"));
 $("burn-button").addEventListener("click", () => {
   const drive = selectedRecorder();
-  if (!drive || !plan?.can_start || !drive.blank || !drive.writable) return;
+  if (!drive || !plan?.burn?.can_start || !drive.blank || !drive.writable) return;
   burnRequest = requestBody();
   burnReturnFocus = document.activeElement;
   const fileCount = burnRequest.file_ids.length;
@@ -897,8 +927,7 @@ $("inspect-system").addEventListener("click", () => action(async () => {
   $("diagnostics-details").closest("details").open = true;
   $("diagnostics-details").textContent = "Inspecting your computer…";
   try {
-    const result = await api("/api/diagnostics");
-    inspectDetailsLoaded = true;
+    const result = await api("/api/diagnostics", { method: "POST" });
     $("diagnostics-details").textContent = JSON.stringify(result, null, 2);
     $("diagnostics-details").closest("details").open = true;
     announce("System inspection complete.");

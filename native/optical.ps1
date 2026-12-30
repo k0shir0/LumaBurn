@@ -112,7 +112,7 @@ function Get-Sha256([string]$Path, [long]$TotalBytes = 0, [long]$OffsetBytes = 0
     finally { $hash.Dispose(); $fileStream.Dispose() }
 }
 function Get-Manifest([string]$Source) {
-    $root = [IO.Path]::GetFullPath($Source).TrimEnd('\') + '\'
+    $root = [IO.Path]::GetFullPath($Source).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
     if (-not [IO.Directory]::Exists($root)) { throw 'The source folder does not exist.' }
     $items = @(Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction Stop)
     if (@($items | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -gt 0) {
@@ -198,15 +198,21 @@ function Get-Inspection {
                     $volume.is_usb = [int]$disk.BusType -eq 7
                     $volume.is_system = [bool]$disk.IsSystem -or [bool]$disk.IsBoot -or $volume.is_system
                     $volume.read_only = [bool]$disk.IsReadOnly -or [bool]$partition.IsReadOnly -or $volume.read_only
+                    if ($volume.is_usb -and -not $volume.is_system -and -not $volume.read_only) {
+                        $guid = $partition.AccessPaths | Where-Object { $_ -like '*Volume{*}*' } | Select-Object -First 1
+                        if ($guid) { $volume.volume_id = [string]$guid }
+                    }
                 }
             }
         }
     } catch { $events += @{ provider = 'LumaBurn'; message = ('USB bus inspection: ' + $_.Exception.Message); level = 'Warning' } }
-    try {
-        $recent = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = @('cdrom', 'disk', 'storahci'); StartTime = (Get-Date).AddDays(-1); Level = @(1, 2, 3) } -MaxEvents 12 -ErrorAction Stop
-        foreach ($event in $recent) { $events += @{ provider = $event.ProviderName; id = $event.Id; timestamp = $event.TimeCreated.ToUniversalTime().ToString('o'); level = $event.LevelDisplayName; message = $event.Message } }
-    } catch {
-        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $events += @{ provider = 'LumaBurn'; level = 'Warning'; message = ('Event-log inspection: ' + $_.Exception.Message) } }
+    if (Request-Value 'diagnostics' $false) {
+        try {
+            $recent = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = @('cdrom', 'disk', 'storahci'); StartTime = (Get-Date).AddDays(-1); Level = @(1, 2, 3) } -MaxEvents 12 -ErrorAction Stop
+            foreach ($event in $recent) { $events += @{ provider = $event.ProviderName; id = $event.Id; timestamp = $event.TimeCreated.ToUniversalTime().ToString('o'); level = $event.LevelDisplayName; message = $event.Message } }
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $events += @{ provider = 'LumaBurn'; level = 'Warning'; message = ('Event-log inspection: ' + $_.Exception.Message) } }
+        }
     }
     return @{ ok = $inspectionOk; action = 'inspect'; drives = $drives; volumes = $volumes; events = $events }
 }
@@ -247,8 +253,8 @@ function Verify-Files([string]$Source, [string]$DiscPath, $Manifest = $null, [in
         if ($ready -or [DateTime]::UtcNow -ge $deadline) { break }
         Start-Sleep -Milliseconds 1000
     } while ($true)
-    $files = @()
-    $errors = @()
+    $files = New-Object 'System.Collections.Generic.List[object]'
+    $errors = New-Object 'System.Collections.Generic.List[object]'
     [long]$bytesVerified = 0
     [long]$totalBytes = ($Manifest | Measure-Object -Property bytes -Sum).Sum
     [int]$matched = 0
@@ -263,8 +269,8 @@ function Verify-Files([string]$Source, [string]$DiscPath, $Manifest = $null, [in
             $file.matched = $file.disc_sha256 -eq $entry.sha256 -and $actualBytes -eq $entry.bytes
             if (-not $file.matched) { throw 'SHA-256 or file length differs from the source.' }
             $matched++
-        } catch { $file.error = $_.Exception.Message; $errors += @{ path = $entry.path; message = $file.error } }
-        $files += $file
+        } catch { $file.error = $_.Exception.Message; $errors.Add(@{ path = $entry.path; message = $file.error }) }
+        $files.Add($file)
         Write-ProgressJson 'verifying' $(if ($totalBytes -gt 0) { [Math]::Round(100.0 * $bytesVerified / $totalBytes, 1) } else { 100 }) ('Read back ' + $entry.path)
     }
     try {
@@ -272,9 +278,9 @@ function Verify-Files([string]$Source, [string]$DiscPath, $Manifest = $null, [in
         foreach ($entry in $Manifest) { [void]$expected.Add($entry.path) }
         foreach ($actual in @(Get-ChildItem -LiteralPath $discRoot -File -Recurse -Force -ErrorAction Stop)) {
             $relative = $actual.FullName.Substring($discRoot.Length)
-            if (-not $expected.Contains($relative)) { $errors += @{ path = $relative; message = 'Unexpected file on the disc.' } }
+            if (-not $expected.Contains($relative)) { $errors.Add(@{ path = $relative; message = 'Unexpected file on the disc.' }) }
         }
-    } catch { $errors += @{ path = $discRoot; message = $_.Exception.Message } }
+    } catch { $errors.Add(@{ path = $discRoot; message = $_.Exception.Message }) }
     return @{ ok = $errors.Count -eq 0; action = 'verify'; verified = $errors.Count -eq 0; algorithm = 'SHA-256'; disc_path = $discRoot; files_expected = $Manifest.Count; files_verified = $matched; bytes_verified = $bytesVerified; files = $files; errors = $errors }
 }
 function Load-Native {
@@ -390,7 +396,7 @@ try {
     $script:Request = Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($null -eq $script:Request -or $script:Request -is [array] -or $script:Request -is [string]) { throw 'The request must be a JSON object.' }
     if ($Action -eq 'inspect') {
-        if ($env:LUMABURN_INSPECT_WORKER -eq '1') { $result = Get-Inspection } else { $result = Inspect-WithTimeout }
+        if ($env:LUMABURN_INSPECT_WORKER -eq '1' -or -not (Request-Value 'diagnostics' $false)) { $result = Get-Inspection } else { $result = Inspect-WithTimeout }
     } else {
         $source = [string](Request-Value 'source_dir')
         if ([string]::IsNullOrWhiteSpace($source)) { throw 'A source folder is required.' }

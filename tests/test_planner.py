@@ -1,7 +1,7 @@
 """Capacity, no-overwrite, and trust-boundary regression checks."""
 import sys
-from pathlib import Path
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -14,6 +14,9 @@ class PlannerTests(unittest.TestCase):
         self.devices = {"drives": [{"id": "drive", "blank": True, "writable": True, "physical_media_type": 10, "capacity_bytes": 4_706_074_624}], "volumes": []}
         self.tools = patch("lumaburn.media.tool_path", return_value="fake-tool.exe")
         self.tools.start()
+        encoder = patch("lumaburn.media.check_encoder")
+        encoder.start()
+        self.addCleanup(encoder.stop)
         self.addCleanup(self.tools.stop)
 
     def plan(self, preset="dvd-video", files=None, **kwargs):

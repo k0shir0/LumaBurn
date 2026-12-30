@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
 import platform
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
@@ -22,7 +22,7 @@ FFMPEG = (
 )
 DVDSTYLER = (
     "DVDStyler-3.2.1-win64.exe",
-    "https://sourceforge.net/projects/dvdstyler/files/dvdstyler/3.2.1/DVDStyler-3.2.1-win64.exe/download",
+    "https://downloads.sourceforge.net/project/dvdstyler/dvdstyler/3.2.1/DVDStyler-3.2.1-win64.exe",
     "99b74055e9b5cceae29b153158563e454905531c966f3cdbe98ea390a6a0e713",
 )
 INNOEXTRACT = (
@@ -105,7 +105,7 @@ def install(update):
             extract_zip(extractor, staging / "innoextract")
             result = subprocess.run(
                 [str(staging / "innoextract" / "innoextract.exe"), "--silent", "--extract", "--output-dir", str(staging / "dvdstyler"), str(installer)],
-                capture_output=True, text=True, errors="replace", timeout=180,
+                check=False, capture_output=True, text=True, errors="replace", timeout=180,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode:

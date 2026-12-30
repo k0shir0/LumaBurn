@@ -1,14 +1,14 @@
 """Compression estimates, source preservation, sampling and resource limits."""
 import hashlib
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -121,7 +121,7 @@ class CompressionTests(unittest.TestCase):
         target.mkdir()
         (target / "file").write_bytes(b"a" * 1024)
         link = self.source / "junction"
-        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], check=False, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if result.returncode:
             self.skipTest("Junction creation unavailable")
         estimate = compression.estimate(self.source)
@@ -139,9 +139,11 @@ class CompressionTests(unittest.TestCase):
 
     def test_inaccessible_sample_and_changed_source_do_not_return_estimates(self):
         path = self.file("ordinary", b"a" * 1024)
-        with patch.object(compression, "_sample", side_effect=PermissionError("unreadable")):
-            with self.assertRaises(PermissionError):
-                compression.estimate(path)
+        with (
+            patch.object(compression, "_sample", side_effect=PermissionError("unreadable")),
+            self.assertRaises(PermissionError),
+        ):
+            compression.estimate(path)
 
         def changed(**changes):
             if changes.get("message", "").startswith("Tested "):
@@ -167,9 +169,11 @@ class CompressionTests(unittest.TestCase):
         cancel.set()
         with self.assertRaises(media.Cancelled):
             compression.estimate(path, cancel=cancel)
-        with patch.object(compression, "MAX_SECONDS", -1):
-            with self.assertRaisesRegex(RuntimeError, "time limit"):
-                compression.estimate(path)
+        with (
+            patch.object(compression, "MAX_SECONDS", -1),
+            self.assertRaisesRegex(RuntimeError, "time limit"),
+        ):
+            compression.estimate(path)
 
     def test_missing_tools_and_gui_winrar_are_rejected(self):
         path = self.file("ordinary", b"a" * 1024)
@@ -230,9 +234,11 @@ class CompressionTests(unittest.TestCase):
         process.poll.side_effect = poll
         process.terminate.side_effect = terminate
         process.__enter__.return_value = process
-        with patch.object(subprocess, "Popen", return_value=process):
-            with self.assertRaises(media.Cancelled):
-                compression._compressed_size(b"source data", "7z", "fake.exe", self.root, cancel, time.monotonic() + 5)
+        with (
+            patch.object(subprocess, "Popen", return_value=process),
+            self.assertRaises(media.Cancelled),
+        ):
+            compression._compressed_size(b"source data", "7z", "fake.exe", self.root, cancel, time.monotonic() + 5)
         process.terminate.assert_called_once()
         self.assertFalse((self.root / "sample.bin").exists())
         self.assertFalse((self.root / "sample.7z").exists())
@@ -242,9 +248,11 @@ class CompressionTests(unittest.TestCase):
         process.__enter__.return_value = process
         process.poll.return_value = 2
         process.returncode = 2
-        with patch.object(subprocess, "Popen", return_value=process):
-            with self.assertRaisesRegex(RuntimeError, "exit code 2"):
-                compression._compressed_size(b"source data", "7z", "fake.exe", self.root, None, time.monotonic() + 5)
+        with (
+            patch.object(subprocess, "Popen", return_value=process),
+            self.assertRaisesRegex(RuntimeError, "exit code 2"),
+        ):
+            compression._compressed_size(b"source data", "7z", "fake.exe", self.root, None, time.monotonic() + 5)
         self.assertFalse((self.root / "sample.bin").exists())
         self.assertFalse((self.root / "sample.7z").exists())
 

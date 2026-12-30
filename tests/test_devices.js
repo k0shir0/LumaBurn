@@ -38,7 +38,7 @@ const state = (drives = [], volumes = []) => run(`state=${JSON.stringify({
 })};online=true;planning=false;plan={can_start:true};renderDiagnostics=()=>{};`);
 const dvd = {id: 'dvd', letter: 'F:', can_write: true, supports_dvd: true, physical_media_type: 10, blank: true, writable: true};
 const cd = {...dvd, id: 'cd', letter: 'E:', supports_dvd: false, physical_media_type: 2};
-const usb = {letter: 'G:', drive_type: 3, is_usb: true, is_system: false, read_only: false, filesystem: 'exFAT', capacity_bytes: 1000, free_bytes: 900};
+const usb = {volume_id: "first",letter: 'G:', drive_type: 3, is_usb: true, is_system: false, read_only: false, filesystem: 'exFAT', capacity_bytes: 1000, free_bytes: 900};
 
 state([cd, dvd]);
 assert.equal(run('bestRecorder(state.devices.drives,"dvd-video").id'), 'dvd');
@@ -50,7 +50,7 @@ format = 'usb-original';
 state([], [usb, {...usb, letter: 'C:', is_system: true}, {...usb, letter: 'H:', read_only: true}, {...usb, letter: 'I:', drive_type: 2, is_usb: false}]);
 assert.equal(run('usbVolumes().map(v=>v.letter).join(",")'), 'G:');
 state([], [{...usb, letter: 'H:'}]);
-run('manualUSB="G:";outputEdited=false;renderDestination();updateControls();');
+run('manualUSB="G:";selectedVolumeId="first";outputEdited=false;renderDestination();updateControls();');
 assert.equal(element('output-dir').value, 'G:\\');
 assert.equal(run('destinationUnavailable()'), true);
 assert.equal(element('prepare-button').disabled, true);
@@ -112,7 +112,7 @@ assert.equal(run('volumeName({letter:"G:",label:"Movies"})'), 'G: · Movies');
 run('state.tools={};renderCompression();');
 assert.equal(element('compression-engine').value, 'lzma');
 assert.equal(element('open-7z').hidden, true);
-run('state.tools={"7z":true,winrar:true};renderCompression();');
+run('state.tools={"7z":true,rar:true,WinRAR:true};renderCompression();');
 assert.equal(element('compression-engine').children.map(option=>option.value).join(','), '7z,winrar,lzma');
 assert.equal(element('open-winrar').hidden, false);
 run('state.compression={state:"completed",total_bytes:1000,estimated_bytes:500,saved_bytes:500,saved_percent:50,sampled_bytes:200,file_count:1};renderCompression();');
@@ -147,3 +147,74 @@ run('state.setup={state:"completed"};state.tools={ffmpeg:true,ffprobe:true,dvdau
 assert.equal(element('setup-notice').hidden, true);
 assert.equal(element('dependency-notice').hidden, true);
 console.log('PASS: destinations, selected files/totals, performance, compression, progress, disc checks, automatic setup and retry');
+
+format = 'usb-original';
+state([], [usb]);
+run('manualUSB=null;outputEdited=false;renderDestination();');
+assert.equal(run('requestBody().volume_id'), 'first');
+state([], [{...usb, volume_id: 'second'}]);
+run('renderDestination();updateControls();');
+assert.equal(run('destinationUnavailable()'), true);
+assert.equal(element('prepare-button').disabled, true);
+assert.equal(element('usb-target').value, 'unavailable');
+state([], [usb]);
+run('renderDestination();updateControls();');
+assert.equal(run('destinationUnavailable()'), false);
+assert.equal(element('prepare-button').disabled, false);
+run('outputEdited=true;manualUSB=null;');
+assert.equal(run('requestBody().volume_id'), null);
+
+format = 'dvd-video';
+state([{...dvd, physical_media_type: 2}]);
+run('manualRecorder="dvd";plan={can_start:true,burn:{can_start:false}};renderDevices();updateControls();');
+assert.equal(element('prepare-button').disabled, false);
+assert.equal(element('burn-button').disabled, true);
+run('plan={can_start:false,burn:{can_start:true}};state.devices.drives[0].physical_media_type=10;updateControls();');
+assert.equal(element('prepare-button').disabled, true);
+assert.equal(element('burn-button').disabled, false);
+
+run('state.tools={WinRAR:true,"7zFM":true};renderCompression()');
+assert.equal(element('compression-engine').children.length, 1);
+assert.equal(element('open-winrar').hidden, false);
+assert.equal(element('open-7z').hidden, false);
+run('state.tools={rar:true,"7z":true};renderCompression()');
+assert.equal(element('compression-engine').children.length, 3);
+assert.equal(element('archiver-actions').hidden, true);
+
+context.crypto = require('node:crypto').webcrypto;
+run(`
+  updateControls=()=>{};
+  announce=()=>{};
+  showError=e=>{state.lastError=e.message;};
+  uploadFile=async file=>{if(file.fail) throw Error("interrupted");state.files.push(file);};
+  api=async()=>({committed:false});
+  loadState=async()=>{state.loads++;renderFiles();};
+`);
+(async () => {
+  for (const count of [10, 100, 200]) {
+    let rows = 0;
+    context.document.createElement = tag => {
+      if (tag === 'li') rows++;
+      return mockElement();
+    };
+    context.batch = Array.from({length:count}, (_,i)=>({id:String(i),name:'movie'+i,size:100}));
+    run('state={files:[],loads:0};fileSignature="";excludedFiles.clear();');
+    await run('uploadFiles(batch)');
+    assert.equal(rows, count);
+    assert.equal(run('state.loads'), 1);
+    run('excludedFiles.add("0")');
+    await run('uploadFiles([{id:"ok",name:"ok",size:4},{fail:true}])');
+    assert.equal(run('state.lastError'), 'interrupted');
+    assert.equal(run('state.loads'), 2);
+    assert.equal(run('selectedFiles().at(-1).id'), 'ok');
+    assert.equal(element('file-list').children[0].children[0].checked, false);
+  }
+  run('state={files:[],loads:0};let reconciliations=0;');
+  context.setTimeout = (callback) => { callback(); return 0; };
+  run('api=async()=>++reconciliations===1 ? {pending:true} : {committed:true};');
+  await run('uploadFiles([{fail:true}])');
+  assert.equal(run('reconciliations'), 2);
+  assert.equal(run('state.lastError'), undefined);
+  assert.equal(run('state.loads'), 1);
+  console.log('PASS: USB identity, independent readiness, archive capabilities and batched partial uploads');
+})().catch(error => { console.error(error); process.exitCode = 1; });

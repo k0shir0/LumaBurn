@@ -1,10 +1,10 @@
 """Idle hot-plug monitoring and optical-operation isolation."""
 import copy
-from pathlib import Path
 import sys
 import threading
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,6 +13,7 @@ from lumaburn import server
 
 class DeviceTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(server, "LAST_POLL", server.time.monotonic()))
         self.original = (server.REFRESHING, server.CURRENT_JOB, copy.deepcopy(server.DEVICES))
         server.REFRESHING = False
         server.CURRENT_JOB = None

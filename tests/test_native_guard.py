@@ -1,11 +1,13 @@
 """Run only safe native functions against temporary files; never load the entrypoint."""
 import json
 import os
-from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
+SHELL = "powershell.exe" if os.name == "nt" else shutil.which("pwsh")
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = r"""
 param([string]$NativePath, [string]$Fixture)
@@ -55,16 +57,16 @@ $result | ConvertTo-Json -Compress
 
 
 class NativeGuardTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "nt", "Windows PowerShell regression")
+    @unittest.skipUnless(SHELL, "PowerShell is required for the isolated manifest checks")
     def test_source_content_and_native_pacing(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             script = root / "guard.ps1"
             script.write_text(DRIVER, encoding="utf-8")
             completed = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                [SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                  str(script), str(ROOT / "native" / "optical.ps1"), str(root / "files")],
-                capture_output=True, text=True, encoding="utf-8-sig", errors="replace", timeout=30,
+                check=False, capture_output=True, text=True, encoding="utf-8-sig", errors="replace", timeout=30,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         self.assertEqual(completed.returncode, 0, completed.stderr)

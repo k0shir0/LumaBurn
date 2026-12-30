@@ -23,8 +23,8 @@ if (-not $alreadyRunning) {
     if (-not $alreadyRunning) { throw 'The app could not start. Check .local/server-error.log or run python -m lumaburn.' }
 }
 if ($NoWindow) { Write-Output $appUrl; exit }
-$edge = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
-if (Test-Path -LiteralPath $edge) {
+$edge = if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe' }
+if ($edge -and (Test-Path -LiteralPath $edge)) {
     Start-Process -FilePath $edge -ArgumentList @("--app=$appUrl", '--window-size=1440,1000')
 } else {
     Start-Process $appUrl

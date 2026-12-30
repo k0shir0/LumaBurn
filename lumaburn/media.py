@@ -5,12 +5,15 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from functools import lru_cache
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 DVD_BYTES = 4_700_000_000
@@ -46,20 +49,25 @@ def tool_path(name: str) -> str | None:
         if extracted.is_file():
             return str(extracted)
         for base in [os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")]:
+            if not base:
+                continue
             candidate = Path(base) / "DVDStyler" / "bin" / "dvdauthor.exe"
             if candidate.is_file():
                 return str(candidate)
     if name.lower() in {"7z", "7zfm", "rar", "winrar"}:
         folder = "7-Zip" if name.lower().startswith("7z") else "WinRAR"
         for base in [os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")]:
+            if not base:
+                continue
             candidate = Path(base) / folder / (name + ".exe")
             if candidate.is_file():
                 return str(candidate)
     return None
 
 
+@lru_cache(maxsize=1)
 def tools_status() -> dict:
-    return {name: bool(tool_path(name)) for name in ["ffmpeg", "ffprobe", "dvdauthor", "7z", "winrar"]}
+    return {name: bool(tool_path(name)) for name in ["ffmpeg", "ffprobe", "dvdauthor", "7z", "7zFM", "rar", "WinRAR"]}
 
 
 def probe(path: Path) -> dict:
@@ -69,7 +77,7 @@ def probe(path: Path) -> dict:
         result["error"] = "FFprobe is missing. Install FFmpeg to inspect media."
         return result
     try:
-        completed = subprocess.run([executable, "-v", "error", "-threads", "1", "-protocol_whitelist", "file,pipe,crypto,data", "-show_format", "-show_streams", "-of", "json", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45, creationflags=process_flags())
+        completed = subprocess.run([executable, "-v", "error", "-threads", "1", "-protocol_whitelist", "file,pipe,crypto,data", "-show_format", "-show_streams", "-of", "json", str(path)], check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45, creationflags=process_flags())
         if completed.returncode:
             result["error"] = "Not recognized as playable media. Original-file presets can still copy it."
             return result
@@ -92,13 +100,92 @@ def probe(path: Path) -> dict:
 
 
 def clean_name(name: str) -> str:
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .")[:150]
-    if not name or name.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
-        name = "media_" + name
-    return name
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .")
+    def shorten(value):
+        suffix = Path(value).suffix
+        if suffix and len(suffix) < 150:
+            stem = value[:-len(suffix)][:150 - len(suffix)].rstrip(" .")
+            return (stem or "_") + suffix
+        return value[:150].rstrip(" .") or "media_"
+
+    cleaned = shorten(name)
+    return shorten("media_" + name) if PureWindowsPath(cleaned).is_reserved() else cleaned
+
+
+DVD_MEDIA_TYPES = {5, 6, 7, 8, 9, 10, 11, 13}
+
+
+def identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+@lru_cache(maxsize=8)
+def ffmpeg_features(executable, fingerprint):
+    # The binary fingerprint is part of the cache key even for in-place upgrades.
+    def listing(*options):
+        return subprocess.run([executable, "-hide_banner", *options], check=True, capture_output=True,
+                              text=True, errors="replace", timeout=10, creationflags=process_flags()).stdout
+
+    def names(option):
+        return {parts[1] for line in listing(option).splitlines() if len(parts := line.split()) >= 2}
+
+    return names("-encoders"), names("-filters"), "reset_sar" in listing("-h", "filter=scale")
+
+
+def check_encoder(executable, preset, files):
+    path = Path(executable).resolve()
+    try:
+        encoders, filters, reset_sar = ffmpeg_features(str(path), identity(path.stat()))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Cannot inspect FFmpeg. Check LUMABURN_FFMPEG and retry setup.") from exc
+    video = preset == "dvd-video" or (preset == "usb-compatible" and any(f["video"] for f in files))
+    codecs, required = set(), set()
+    if video:
+        required.update({"scale", "format"})
+        if not reset_sar:
+            required.add("scale reset_sar")
+        if any(f.get("color_transfer") in {"smpte2084", "arib-std-b67"} for f in files):
+            required.update({"zscale", "tonemap"})
+        if preset == "dvd-video":
+            codecs.update({"mpeg2video", "ac3"})
+            required.update({"pad", "setsar"})
+            if any(not f["audio"] for f in files):
+                required.add("anullsrc")
+        else:
+            codecs.add("libx264")
+            if any(f["video"] and f["audio"] for f in files):
+                codecs.add("aac")
+    if preset == "mp3" or (preset == "usb-compatible" and any(not f["video"] for f in files)):
+        codecs.add("libmp3lame")
+    missing = (codecs - encoders) | (required - filters)
+    if missing:
+        raise ValueError("FFmpeg lacks " + ", ".join(sorted(missing)) +
+                         ". Set LUMABURN_FFMPEG to a compatible full build and restart.")
 
 
 def make_plan(request: dict, files: list[dict], devices: dict) -> dict:
+    preset = request.get("preset", "dvd-video")
+    errors = []
+    if preset in {"dvd-video", "usb-compatible", "mp3"}:
+        encoder, probe_path = tool_path("ffmpeg"), tool_path("ffprobe")
+        if not encoder or not probe_path:
+            errors.append("FFmpeg and FFprobe are required for this preset.")
+        elif files:
+            try:
+                check_encoder(encoder, preset, files)
+            except ValueError as exc:
+                errors.append(str(exc))
+    if preset == "dvd-video" and not tool_path("dvdauthor"):
+        errors.append("DVD authoring tools are missing. Check automatic setup at the top of the app.")
+    if preset not in {"dvd-video", "data-disc"}:
+        return _plan(request, files, devices, errors)
+    image = _plan(dict(request, action="prepare"), files, devices, errors)
+    burn = _plan(dict(request, action="burn"), files, devices, errors)
+    active = burn if request.get("action") == "burn" else image
+    return {**active, "image": image, "burn": burn}
+
+
+def _plan(request, files, devices, tool_errors):
     preset = request.get("preset", "dvd-video")
     if preset not in {p["id"] for p in PRESETS}:
         raise ValueError("Unknown preset.")
@@ -109,12 +196,16 @@ def make_plan(request: dict, files: list[dict], devices: dict) -> dict:
     if request.get("performance", "gentle") not in {"gentle", "full"}:
         raise ValueError("Choose gentle or full performance.")
     if not isinstance(request.get("label", "LUMABURN"), str):
-        raise ValueError("The disc label must be text.")
-    errors, notes = [], []
+        raise TypeError("The disc label must be text.")
+    errors, notes = tool_errors.copy(), []
     if request.get("action") == "burn" and preset not in {"dvd-video", "data-disc"}:
         errors.append("Burning requires the DVD player or Data DVD preset.")
     drive = next((d for d in devices.get("drives", []) if d["id"] == request.get("recorder_id")), None)
-    capacity = int(drive.get("capacity_bytes") or DVD_BYTES) if drive else DVD_BYTES
+    capacity = DVD_BYTES
+    if request.get("action") == "burn":
+        capacity = int((drive or {}).get("capacity_bytes") or 0)
+        if drive and drive.get("free_bytes") is not None:
+            capacity = min(capacity, int(drive["free_bytes"]))
     duration = sum(f["duration"] for f in files)
     estimated = sum(f["size"] for f in files)
     bitrate = None
@@ -123,8 +214,6 @@ def make_plan(request: dict, files: list[dict], devices: dict) -> dict:
     if len(files) > 99 and preset == "dvd-video":
         errors.append("A video DVD supports at most 99 titles.")
     if preset in {"dvd-video", "usb-compatible", "mp3"}:
-        if not all(tools_status()[n] for n in ["ffmpeg", "ffprobe"]):
-            errors.append("FFmpeg and FFprobe are required for this preset.")
         if any(f.get("duration", 0) <= 0 for f in files):
             errors.append("Every file must have a readable, positive duration for conversion.")
         if preset == "dvd-video" and any(not f["video"] for f in files):
@@ -137,9 +226,7 @@ def make_plan(request: dict, files: list[dict], devices: dict) -> dict:
             notes.append("HDR video will be tone-mapped to SDR for older players.")
         notes.append("Conversion uses the first video and audio streams. Alternate tracks and subtitles are not carried over; keep originals to preserve them.")
     if preset == "dvd-video":
-        if not tool_path("dvdauthor"):
-            errors.append("DVD authoring tools are missing. Check automatic setup at the top of the app.")
-        if duration > 0:
+        if duration > 0 and capacity > 0:
             bitrate = min(8_000_000, int(capacity * 0.92 * 8 / duration - 192_000))
             if bitrate < 1_000_000:
                 errors.append("These videos are too long for a good-quality single DVD. Split them across discs.")
@@ -155,16 +242,16 @@ def make_plan(request: dict, files: list[dict], devices: dict) -> dict:
     else:
         notes.append("Original files are copied without compression or quality loss and verified with SHA-256.")
     if preset in {"dvd-video", "data-disc"}:
-        if estimated > capacity * 0.98:
+        if capacity and estimated > capacity * 0.98:
             errors.append("The estimated output does not fit this disc.")
         if drive and not drive.get("blank"):
             notes.append("This disc already contains data. Export an image or insert a blank disc; LumaBurn will not erase it.")
         if request.get("action") == "burn":
             if not drive:
                 errors.append("Select a connected DVD writer.")
-            elif not drive.get("writable") or not drive.get("blank"):
+            elif not capacity or drive.get("write_protected") or not drive.get("writable") or not drive.get("blank"):
                 errors.append("Burning requires blank, supported, writable media. Existing discs are never erased.")
-            elif preset == "dvd-video" and drive.get("physical_media_type") not in {5, 6, 7, 8, 9, 10, 11, 13}:
+            elif preset == "dvd-video" and drive.get("physical_media_type") not in DVD_MEDIA_TYPES:
                 errors.append("DVD player mode needs a blank DVD, rather than CD or Blu-ray media.")
     return {"estimated_bytes": estimated, "capacity_bytes": capacity if preset in {"dvd-video", "data-disc"} else None, "video_bitrate": bitrate, "notes": notes, "can_start": not errors, "errors": errors, "requires_authoring": preset == "dvd-video"}
 
@@ -189,10 +276,11 @@ def io_pause(job, size, elapsed=0.0):
 def sha256(path: Path, job=None, start=None, span=0) -> str:
     digest = hashlib.sha256()
     read, size, last_update = 0, max(path.stat().st_size, 1), 0
+    buffer = memoryview(bytearray(min(size, 1024 * 1024)))
     with path.open("rb") as source:
         while True:
             block_timer = time.monotonic()
-            block = source.read(4 * 1024 * 1024)
+            block = buffer[:source.readinto(buffer)]
             if not block:
                 break
             if job and job.cancel.is_set():
@@ -255,12 +343,28 @@ def video_filter(file: dict, dvd: bool, standard: str) -> str:
     return ",".join(filters)
 
 
+@contextmanager
+def pending_output(final, job):
+    # A private sibling directory keeps the format suffix for FFmpeg.
+    with tempfile.TemporaryDirectory(dir=final.parent, prefix=".pending-") as folder:
+        path = Path(folder) / final.name
+        yield path
+        if job.cancel.is_set():
+            raise Cancelled("Cancelled before publishing output.")
+        if final.exists():
+            raise FileExistsError(final)
+        path.rename(final)
+        if job.request.get("preset") != "dvd-video":
+            job.record_output(final.name)
+
+
 def encode_files(request: dict, files: list[dict], plan: dict, output: Path, job) -> Path:
     preset = request["preset"]
     destination = output / ("disc" if preset == "data-disc" else "media")
     destination.mkdir()
     total = max(sum(f.get("duration", 0) for f in files), 1)
     total_bytes = max(sum(f["size"] for f in files), 1)
+    ffmpeg = None if preset in {"data-disc", "usb-original"} else tool_path("ffmpeg")
     copied_bytes = 0
     elapsed = 0
     manifest = []
@@ -268,66 +372,79 @@ def encode_files(request: dict, files: list[dict], plan: dict, output: Path, job
         if job.cancel.is_set():
             raise Cancelled("Cancelled before disc writing.")
         source = Path(file["path"])
-        if not source.is_file() or source.stat().st_size != file["size"]:
+        expected = file.get("identity") or identity(source.stat())
+        if not source.is_file() or identity(source.stat()) != expected or expected[2] != file["size"]:
             raise RuntimeError(f"Source file changed or disappeared: {file['name']}")
         name = f"{index:02d}_" + clean_name(file["name"])
         job.update(phase="preparing", phase_progress=0, message=f"Preparing {index} of {len(files)}: {file['name']}")
-        if preset in {"data-disc", "usb-original"}:
-            target = destination / name
-            digest = hashlib.sha256()
-            file_bytes, last_update = 0, 0
-            with source.open("rb") as incoming, target.open("xb") as outgoing:
-                while True:
-                    block_timer = time.monotonic()
-                    block = incoming.read(4 * 1024 * 1024)
-                    if not block:
-                        break
-                    if job.cancel.is_set():
-                        raise Cancelled("Copy cancelled.")
-                    outgoing.write(block)
-                    digest.update(block)
-                    file_bytes += len(block)
-                    io_pause(job, len(block), time.monotonic() - block_timer)
-                    if time.monotonic() - last_update >= 0.15 or file_bytes == file["size"]:
-                        job.update(progress=round((copied_bytes + file_bytes) / (2 * total_bytes) * 75, 1), phase_progress=round(file_bytes / max(file["size"], 1) * 100, 1))
-                        last_update = time.monotonic()
-                outgoing.flush()
-                os.fsync(outgoing.fileno())
-            job.update(phase_progress=0, message=f"Verifying {index} of {len(files)}: {file['name']}")
-            if sha256(target, job, (copied_bytes + file["size"]) / (2 * total_bytes) * 75, file["size"] / (2 * total_bytes) * 75) != digest.hexdigest():
-                raise RuntimeError(f"Copy verification failed: {file['name']}")
-            manifest.append({"file": target.name, "sha256": digest.hexdigest(), "bytes": target.stat().st_size})
-            copied_bytes += file["size"] * 2
-            job.update(progress=round(copied_bytes / (2 * total_bytes) * 75, 1))
-            continue
-        ffmpeg = tool_path("ffmpeg")
-        threads = max(1, min(2, (os.cpu_count() or 1) // 4)) if request.get("performance", "gentle") == "gentle" else 0
-        base = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-nostats", "-stats_period", "0.25", "-filter_threads", str(threads), "-filter_complex_threads", str(threads), "-threads", str(threads), "-protocol_whitelist", "file,pipe,crypto,data", "-i", str(source)]
-        encoder_threads = ["-threads", str(threads)]
         if preset == "dvd-video":
-            target = destination / (Path(name).stem + ".mpg")
-            standard = request.get("standard", "ntsc")
-            video_options = ["-map", f"0:{file['video_index']}", "-target", standard + "-dvd", "-vf", video_filter(file, True, standard), "-aspect", "16:9", "-b:v", str(plan["video_bitrate"]), "-maxrate:v", "9000000", "-minrate:v", "0", "-bufsize:v", "1835008", "-pix_fmt", "yuv420p", "-color_primaries", "smpte170m" if standard == "ntsc" else "bt470bg", "-color_trc", "bt709", "-colorspace", "smpte170m" if standard == "ntsc" else "bt470bg", "-passlogfile", str(output / f"pass-{index}")]
-            start, span = elapsed / total * 70, file["duration"] / total * 70
-            job.update(message=f"Analyzing video {index} of {len(files)} (pass 1 of 2)")
-            run_process(base + video_options + encoder_threads + ["-pass", "1", "-an", "-progress", "pipe:1", "-f", "null", os.devnull], job, file["duration"], start, span / 2)
-            second_base = base if file["audio"] else base + ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-            audio_options = ["-map", f"0:{file['audio_index']}" if file["audio"] else "1:a:0", "-c:a", "ac3", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-t", str(file["duration"])]
-            job.update(message=f"Encoding video {index} of {len(files)} (pass 2 of 2)")
-            run_process(second_base + video_options + ["-pass", "2"] + audio_options + encoder_threads + ["-progress", "pipe:1", str(target)], job, file["duration"], start + span / 2, span / 2)
-        else:
-            video = preset == "usb-compatible" and file["video"]
-            extension = ".mp4" if video else ".mp3"
-            target = destination / (Path(name).stem + extension)
-            if video:
-                options = ["-map", f"0:{file['video_index']}", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "24" if request.get("quality") == "compact" else "20", "-vf", video_filter(file, False, "ntsc"), "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-movflags", "+faststart", "-map_metadata", "0"]
+            name = Path(name).stem + ".mpg"
+        elif preset in {"usb-compatible", "mp3"}:
+            name = Path(name).stem + (".mp4" if preset == "usb-compatible" and file["video"] else ".mp3")
+        with pending_output(destination / name, job) as target:
+            if preset in {"data-disc", "usb-original"}:
+                digest = hashlib.sha256()
+                file_bytes, last_update = 0, 0
+                with source.open("rb") as incoming, target.open("xb") as outgoing:
+                    if identity(os.fstat(incoming.fileno())) != expected:
+                        raise RuntimeError(f"Source changed before copying: {source.name}")
+                    buffer = memoryview(bytearray(min(max(file["size"], 1), 1024 * 1024)))
+                    while True:
+                        block_timer = time.monotonic()
+                        block = buffer[:incoming.readinto(buffer)]
+                        if not block:
+                            break
+                        if job.cancel.is_set():
+                            raise Cancelled("Copy cancelled.")
+                        if file_bytes + len(block) > file["size"]:
+                            raise RuntimeError(f"Source grew while copying: {source.name}")
+                        outgoing.write(block)
+                        digest.update(block)
+                        file_bytes += len(block)
+                        io_pause(job, len(block), time.monotonic() - block_timer)
+                        if time.monotonic() - last_update >= 0.15 or file_bytes == file["size"]:
+                            job.update(progress=round((copied_bytes + file_bytes) / (2 * total_bytes) * 75, 1), phase_progress=round(file_bytes / max(file["size"], 1) * 100, 1))
+                            last_update = time.monotonic()
+                    if file_bytes != file["size"] or identity(os.fstat(incoming.fileno())) != expected:
+                        raise RuntimeError(f"Source changed while copying: {source.name}")
+                    outgoing.flush()
+                    os.fsync(outgoing.fileno())
+                job.update(phase_progress=0, message=f"Verifying {index} of {len(files)}: {file['name']}")
+                if sha256(target, job, (copied_bytes + file["size"]) / (2 * total_bytes) * 75, file["size"] / (2 * total_bytes) * 75) != digest.hexdigest():
+                    raise RuntimeError(f"Copy verification failed: {file['name']}")
+                if target.stat().st_size != file["size"] or identity(source.stat()) != expected:
+                    raise RuntimeError(f"Copy length or source changed: {source.name}")
+                manifest.append({"file": target.name, "sha256": digest.hexdigest(), "bytes": file_bytes})
+                copied_bytes += file["size"] * 2
+                job.update(progress=round(copied_bytes / (2 * total_bytes) * 75, 1))
+                continue
+            threads = max(1, min(2, (os.cpu_count() or 1) // 4)) if request.get("performance", "gentle") == "gentle" else 0
+            base = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-nostats", "-stats_period", "0.25", "-filter_threads", str(threads), "-filter_complex_threads", str(threads), "-threads", str(threads), "-protocol_whitelist", "file,pipe,crypto,data", "-i", str(source)]
+            encoder_threads = ["-threads", str(threads)]
+            if preset == "dvd-video":
+                standard = request.get("standard", "ntsc")
+                video_options = ["-map", f"0:{file['video_index']}", "-target", standard + "-dvd", "-vf", video_filter(file, True, standard), "-aspect", "16:9", "-b:v", str(plan["video_bitrate"]), "-maxrate:v", "9000000", "-minrate:v", "0", "-bufsize:v", "1835008", "-pix_fmt", "yuv420p", "-color_primaries", "smpte170m" if standard == "ntsc" else "bt470bg", "-color_trc", "bt709", "-colorspace", "smpte170m" if standard == "ntsc" else "bt470bg", "-passlogfile:v", str(output / f"pass-{index}")]
+                start, span = elapsed / total * 70, file["duration"] / total * 70
+                job.update(message=f"Analyzing video {index} of {len(files)} (pass 1 of 2)")
+                run_process(base + video_options + encoder_threads + ["-pass:v", "1", "-an", "-progress", "pipe:1", "-f", "null", os.devnull], job, file["duration"], start, span / 2)
+                second_base = base if file["audio"] else base + ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+                audio_options = ["-map", f"0:{file['audio_index']}" if file["audio"] else "1:a:0", "-c:a", "ac3", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-t", str(file["duration"])]
+                job.update(message=f"Encoding video {index} of {len(files)} (pass 2 of 2)")
+                run_process(second_base + video_options + ["-pass:v", "2"] + audio_options + encoder_threads + ["-progress", "pipe:1", str(target)], job, file["duration"], start + span / 2, span / 2)
             else:
-                options = ["-map", f"0:{file['audio_index']}", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "-id3v2_version", "3", "-map_metadata", "0"]
-            run_process(base + options + encoder_threads + ["-progress", "pipe:1", str(target)], job, file["duration"], elapsed / total * 75, file["duration"] / total * 75)
-        checked = probe(target)
-        if checked.get("error") or not checked.get("duration"):
-            raise RuntimeError(f"Encoded file did not pass media inspection: {target.name}")
-        manifest.append({"file": target.name, "sha256": sha256(target, job), "bytes": target.stat().st_size})
+                video = preset == "usb-compatible" and file["video"]
+                if video:
+                    options = ["-map", f"0:{file['video_index']}", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "24" if request.get("quality") == "compact" else "20", "-vf", video_filter(file, False, "ntsc"), "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-movflags", "+faststart", "-map_metadata", "0"]
+                else:
+                    options = ["-map", f"0:{file['audio_index']}", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "-id3v2_version", "3", "-map_metadata", "0"]
+                run_process(base + options + encoder_threads + ["-progress", "pipe:1", str(target)], job, file["duration"], elapsed / total * 75, file["duration"] / total * 75)
+            checked = probe(target)
+            if checked.get("error") or not checked.get("duration"):
+                raise RuntimeError(f"Encoded file did not pass media inspection: {target.name}")
+            if identity(source.stat()) != expected:
+                raise RuntimeError(f"Source changed during conversion: {source.name}")
+            if preset != "dvd-video":
+                manifest.append({"file": target.name, "sha256": sha256(target, job), "bytes": target.stat().st_size})
         elapsed += file["duration"]
     if preset == "dvd-video":
         disc = output / "disc"

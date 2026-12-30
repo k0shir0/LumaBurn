@@ -1,8 +1,8 @@
 """Gentle-mode I/O pacing and cancellation, independent of scheduler timing."""
-from pathlib import Path
 import sys
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
