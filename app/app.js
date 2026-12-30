@@ -757,9 +757,13 @@ async function uploadFiles(files) {
       try {
         await uploadFile(files[index], index, files.length, id);
       } catch (error) {
-        // A lost response may follow a successful queue commit.
-        const result = await api(`/api/uploads/${id}`).catch(() => null);
-        if (!result?.committed) throw error;
+        // The server may still be inspecting the upload after losing the response.
+        for (let attempt = 0; ; attempt += 1) {
+          const result = await api(`/api/uploads/${id}`).catch(() => null);
+          if (result?.committed) break;
+          if (!result?.pending || attempt >= 60) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
       }
     }
     announce(`${files.length} ${files.length === 1 ? "file" : "files"} added to your project.`);

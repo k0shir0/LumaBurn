@@ -98,8 +98,9 @@ removal. When idle, use **Delete unused copies from this session** on Media.
 Earlier sessions require manual cleanup with LumaBurn closed. Add files selects
 originals in place and does not add them to cleanup.
 
-USB selections use the Windows volume identifier. Reconnect the original drive
-or select a replacement explicitly. Keep the drive connected until completion.
+USB selections stay bound to the selected Windows volume, even if Windows
+reassigns its drive letter. Keep the drive connected until completion. Reconnect
+the original drive or select a replacement explicitly.
 Custom folders use the path you entered. ISO planning uses a 4.7 GB image
 budget independently of the selected recorder. For video conversion, use an
 FFmpeg build supporting the scale filter's `reset_sar` option. Set

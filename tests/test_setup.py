@@ -1,12 +1,12 @@
 """Download trust boundaries, interrupted setup, and first-run orchestration."""
 import hashlib
 import io
-from pathlib import Path
 import subprocess
 import tempfile
 import threading
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -93,9 +93,11 @@ class SetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             cache = Path(temporary)
             package = ("tool.exe", "https://example.test/tool", "0" * 64)
-            with patch("lumaburn.setup.urlopen", return_value=response(b"corrupt")):
-                with self.assertRaisesRegex(RuntimeError, "verification failed"):
-                    setup.download(package, cache, lambda **_: None)
+            with (
+                patch("lumaburn.setup.urlopen", return_value=response(b"corrupt")),
+                self.assertRaisesRegex(RuntimeError, "verification failed"),
+            ):
+                setup.download(package, cache, lambda **_: None)
             self.assertFalse((cache / "tool.exe").exists())
             self.assertFalse((cache / "tool.exe.part").exists())
 
@@ -105,9 +107,11 @@ class SetupTests(unittest.TestCase):
             target = cache / "tool.zip"
             target.write_bytes(b"bad cache")
             package = (target.name, "https://example.test/tool", hashlib.sha256(b"good").hexdigest())
-            with patch("lumaburn.setup.urlopen", side_effect=OSError("offline")):
-                with self.assertRaises(OSError):
-                    setup.download(package, cache, lambda **_: None)
+            with (
+                patch("lumaburn.setup.urlopen", side_effect=OSError("offline")),
+                self.assertRaises(OSError),
+            ):
+                setup.download(package, cache, lambda **_: None)
             with patch("lumaburn.setup.urlopen", return_value=response(b"good")):
                 setup.download(package, cache, lambda **_: None)
             self.assertEqual(target.read_bytes(), b"good")
@@ -130,9 +134,11 @@ class SetupTests(unittest.TestCase):
             destination = root / "tools/ffmpeg"
             destination.mkdir(parents=True)
             (destination / ".ready").touch()
-            with patch("lumaburn.setup.shutil.copytree", side_effect=OSError("interrupted")):
-                with self.assertRaises(OSError):
-                    setup.publish(source, destination, ("ffmpeg",))
+            with (
+                patch("lumaburn.setup.shutil.copytree", side_effect=OSError("interrupted")),
+                self.assertRaises(OSError),
+            ):
+                setup.publish(source, destination, ("ffmpeg",))
             self.assertFalse((destination / ".ready").exists())
 
     def test_first_setup_and_second_offline_launch(self):

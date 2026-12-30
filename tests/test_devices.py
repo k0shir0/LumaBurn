@@ -1,10 +1,10 @@
 """Idle hot-plug monitoring and optical-operation isolation."""
 import copy
-from pathlib import Path
 import sys
 import threading
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

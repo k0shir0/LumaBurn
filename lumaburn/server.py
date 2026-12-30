@@ -3,23 +3,24 @@ from __future__ import annotations
 
 import argparse
 import copy
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
-from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
 import threading
 import time
-from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import media
-from . import compression
-from . import dvdtests
-from . import setup
+from . import compression, dvdtests, media, setup
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCAL = ROOT / ".local"
@@ -31,6 +32,7 @@ DEVICE_READY = threading.Condition(LOCK)
 QUEUE_REVISION = secrets.randbits(48)
 LAST_POLL = time.monotonic()
 RETIRED_UPLOADS = {}
+PENDING_UPLOADS = set()
 FILES: dict[str, dict] = {}
 DEVICES = {"drives": [], "volumes": [], "events": []}
 CURRENT_JOB = None
@@ -77,6 +79,7 @@ def prepare_tools():
                     QUEUE_REVISION += 1
         update(state="completed", message="Media tools are ready.", progress=100)
     except Exception as exc:
+        logger.debug("Tool setup failed.", exc_info=True)
         update(state="failed", message=f"Tool setup could not finish. {exc}", progress=None)
     finally:
         media.tools_status.cache_clear()
@@ -91,7 +94,7 @@ def native(action: str, request: dict | None = None, job=None, timeout=60) -> di
     command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Action", action, "-RequestPath", str(config)]
     try:
         if job is None:
-            response = subprocess.run(command, capture_output=True, text=True, encoding="utf-8-sig", errors="replace", timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            response = subprocess.run(command, check=False, capture_output=True, text=True, encoding="utf-8-sig", errors="replace", timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             lines = response.stdout.strip().splitlines()
             if not lines:
                 raise RuntimeError(response.stderr.strip() or "The native drive service returned no result.")
@@ -162,6 +165,7 @@ def refresh_devices(allow_active_job=False, diagnostics=False):
         with LOCK:
             DEVICES = {key: detected.get(key, []) for key in ["drives", "volumes", "events"]}
     except Exception as exc:
+        logger.debug("Device inspection failed.", exc_info=True)
         with LOCK:
             DEVICES = {"drives": [], "volumes": [], "events": [{"message": str(exc), "level": "error"}]}
     finally:
@@ -239,11 +243,19 @@ def cleanup_uploads():
         require_idle()
         referenced = {Path(record["path"]) for record in FILES.values()}
         for path, stamp in list(RETIRED_UPLOADS.items()):
-            if path in referenced or path.parent.parent != LOCAL / "uploads":
+            if path in referenced:
                 continue
-            if path.resolve() != path or not path.is_file() or media.identity(path.stat()) != stamp:
+            try:
+                if (path.parent.parent != LOCAL / "uploads" or path.resolve() != path
+                        or not path.is_file() or media.identity(path.stat()) != stamp):
+                    del RETIRED_UPLOADS[path]
+                    continue
+                path.unlink()
+            except FileNotFoundError:
+                del RETIRED_UPLOADS[path]
                 continue
-            path.unlink()
+            except OSError:
+                continue
             del RETIRED_UPLOADS[path]
             removed += 1
             try:
@@ -267,12 +279,14 @@ def selected_files(request):
 
 
 def validate_usb(destination, volume_id, devices):
-    if volume_id and destination == destination.parent and destination.drive:
+    volume_root = r"\\\\\?\\Volume\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}\\"
+    if (isinstance(volume_id, str) and re.fullmatch(volume_root, volume_id, re.IGNORECASE)
+            and destination == destination.parent and destination.drive):
         for volume in devices.get("volumes", []):
             if (volume.get("letter") == destination.drive.upper() and volume.get("volume_id") == volume_id
                     and volume.get("is_usb") and not volume.get("is_system") and volume.get("read_only") is False
                     and volume.get("filesystem") and volume.get("drive_type") in (2, 3)):
-                return
+                return volume
     raise ValueError("Selected USB volume changed or is unavailable. Reconnect it or reselect the drive.")
 
 
@@ -283,6 +297,7 @@ class Job:
         self.cancel = threading.Event()
         self.process = None
         self.noninterruptible = False
+        self.output_path = None
         self.last_progress = 0
         self.data = {"id": uuid.uuid4().hex, "action": self.request.get("action", "prepare"), "preset": self.request.get("preset"), "state": "queued", "phase": "queued", "progress": 0, "phase_progress": None, "message": "Waiting to prepare media", "logs": [], "output_dir": None, "error": None, "noninterruptible": False}
 
@@ -328,27 +343,35 @@ class Job:
             protected = [ROOT / "app", ROOT / "native", ROOT / "lumaburn", ROOT / "scripts", ROOT / ".git", ROOT / ".agents", ROOT / ".codex"]
             if any(destination == p or p in destination.parents for p in protected):
                 raise ValueError("Choose a media output folder outside application source folders.")
+            display_destination = destination
             if self.request.get("volume_id") is not None:
                 # Refresh after planning and before any destination directories exist.
                 if not refresh_devices(allow_active_job=True):
                     raise ValueError("Unable to confirm USB destination. Reselect the drive.")
                 with LOCK:
                     devices = DEVICES
-                validate_usb(destination, self.request["volume_id"], devices)
-            if not destination.exists():
-                destination.mkdir(parents=True)
+                volume = validate_usb(destination, self.request["volume_id"], devices)
+                # A drive letter can be reassigned after preflight. All writes
+                # must use the verified volume's stable Windows path.
+                destination = Path(volume["volume_id"])
+                if not destination.is_dir():
+                    raise ValueError("Selected USB volume is unavailable. Reconnect it and retry.")
+            else:
+                if not destination.exists():
+                    destination.mkdir(parents=True)
+                volume = next((v for v in devices.get("volumes", []) if destination.drive.upper().rstrip("\\") == v.get("letter", "").upper().rstrip("\\")), None)
             if not destination.is_dir():
                 raise ValueError("The output location must be a folder.")
             multiplier = 3 if self.request["preset"] == "dvd-video" else 2 if self.request["preset"] == "data-disc" else 1.1
             required = int(plan["estimated_bytes"] * multiplier + 64 * 1024 * 1024)
             if shutil.disk_usage(destination).free < required:
                 raise ValueError(f"Not enough free space for conversion and verification. About {required / 1e9:.2f} GB is needed.")
-            volume = next((v for v in devices.get("volumes", []) if destination.drive.upper().rstrip("\\") == v.get("letter", "").upper().rstrip("\\")), None)
             if volume and volume.get("filesystem", "").upper() == "FAT32" and self.request["preset"] == "usb-original" and any(f["size"] >= 4_294_967_296 for f in self.files):
                 raise ValueError("FAT32 cannot hold files of 4 GiB or larger. Choose an exFAT/NTFS location or convert the media.")
             output = destination / (time.strftime("LumaBurn-%Y%m%d-%H%M%S-") + self.data["id"][:6])
             output.mkdir()
-            self.update(output_dir=str(output))
+            self.output_path = output
+            self.update(output_dir=str(display_destination / output.name))
             authored = media.encode_files(self.request, self.files, plan, output, self)
             if self.cancel.is_set():
                 raise media.Cancelled("Cancelled before disc writing.")
@@ -393,6 +416,7 @@ class Job:
         except media.Cancelled as exc:
             self.update(state="cancelled", phase="cancelled", message=str(exc), error=None)
         except Exception as exc:
+            logger.debug("Media job failed.", exc_info=True)
             self.log(str(exc))
             self.update(state="failed", phase="failed", message="The operation stopped; see the details below", error=str(exc))
 
@@ -419,6 +443,7 @@ class CompressionTask:
         except media.Cancelled as exc:
             self.update(state="cancelled", message=str(exc))
         except Exception as exc:
+            logger.debug("Compression estimate failed.", exc_info=True)
             self.update(state="failed", error=str(exc), message="Compression estimate stopped")
 
 
@@ -434,7 +459,7 @@ def picker(name):
     if not PICKER_LOCK.acquire(blocking=False):
         raise ValueError("A file or folder picker is already open. Finish or cancel it first.")
     try:
-        result = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "native" / (name + ".ps1"))], capture_output=True, text=True, encoding="utf-8-sig", errors="replace", timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "native" / (name + ".ps1"))], check=False, capture_output=True, text=True, encoding="utf-8-sig", errors="replace", timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or "The file picker failed.")
         return json.loads(result.stdout.strip())
@@ -477,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Request too large.")
         result = json.loads(self.rfile.read(size) or b"{}")
         if not isinstance(result, dict):
-            raise ValueError("Expected a JSON object.")
+            raise TypeError("Expected a JSON object.")
         return result
 
     def do_GET(self):
@@ -493,7 +518,8 @@ class Handler(BaseHTTPRequestHandler):
                 upload_id = uuid.UUID(path.rsplit("/", 1)[1]).hex
                 with LOCK:
                     committed = bool(FILES.get(upload_id, {}).get("uploaded"))
-                self.json({"committed": committed})
+                    pending = upload_id in PENDING_UPLOADS and not committed
+                self.json({"committed": committed, "pending": pending})
             elif path == "/docs/help":
                 self.send_bytes((ROOT / "README.md").read_bytes(), "text/plain; charset=utf-8")
             elif path in {"/", "/index.html", "/style.css", "/app.js"}:
@@ -629,10 +655,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.json({"ok": True})
             elif path == "/api/open-output":
                 with LOCK:
-                    output = CURRENT_JOB.data.get("output_dir") if CURRENT_JOB else None
+                    job = CURRENT_JOB
+                    output = job.data.get("output_dir") if job else None
                 output = Path(output or DEFAULT_OUTPUT).resolve()
                 if not output.is_dir():
                     raise ValueError("There is no output folder yet.")
+                if job and job.output_path and not output.samefile(job.output_path):
+                    raise ValueError("The output drive changed. Reconnect it before opening the folder.")
                 os.startfile(str(output))
                 self.json({"ok": True})
             else:
@@ -642,7 +671,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             # The client can reconcile a committed upload by its transfer ID.
             return
-        except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        except (ValueError, TypeError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             self.json({"error": str(exc)}, 400)
 
     def upload(self):
@@ -655,31 +684,40 @@ class Handler(BaseHTTPRequestHandler):
             upload_id = uuid.UUID(upload_id).hex
             with LOCK:
                 existing = FILES.get(upload_id)
+                if not existing:
+                    if upload_id in PENDING_UPLOADS:
+                        raise ValueError("This upload is still being processed.")
+                    PENDING_UPLOADS.add(upload_id)
             if existing:
                 if not existing["uploaded"] or existing["name"] != name or existing["size"] != size:
                     raise ValueError("The upload ID belongs to another file.")
                 self.json({"file": public_file(existing)}, 200)
                 return
         staging = LOCAL / "uploads" / uuid.uuid4().hex
-        staging.mkdir(parents=True)
         file = staging / name
         try:
-            if shutil.disk_usage(staging).free < size + 64 * 1024 * 1024:
-                raise ValueError("Not enough staging space. Use Add files to select originals without copying them.")
-            self.connection.settimeout(60)
-            remaining = size
-            with file.open("xb") as output:
-                while remaining:
-                    block = self.rfile.read(min(4 * 1024 * 1024, remaining))
-                    if not block:
-                        raise ValueError("The file transfer was interrupted.")
-                    output.write(block)
-                    remaining -= len(block)
-            record = add_file(file, uploaded=True, upload_id=upload_id)
-        except Exception:
-            file.unlink(missing_ok=True)
-            staging.rmdir()
-            raise
+            staging.mkdir(parents=True)
+            try:
+                if shutil.disk_usage(staging).free < size + 64 * 1024 * 1024:
+                    raise ValueError("Not enough staging space. Use Add files to select originals without copying them.")
+                self.connection.settimeout(60)
+                remaining = size
+                with file.open("xb") as output:
+                    while remaining:
+                        block = self.rfile.read(min(4 * 1024 * 1024, remaining))
+                        if not block:
+                            raise ValueError("The file transfer was interrupted.")
+                        output.write(block)
+                        remaining -= len(block)
+                record = add_file(file, uploaded=True, upload_id=upload_id)
+            except Exception:
+                file.unlink(missing_ok=True)
+                staging.rmdir()
+                raise
+        finally:
+            if upload_id:
+                with LOCK:
+                    PENDING_UPLOADS.discard(upload_id)
         # A lost response cannot roll back ownership of an admitted file.
         self.json({"file": record}, 201)
 

@@ -195,11 +195,13 @@ function Get-Inspection {
             if ($null -eq $disk) { continue }
             foreach ($volume in $volumes) {
                 if ($volume.letter -eq ($letter + ':')) {
-                    $guid = $partition.AccessPaths | Where-Object { $_ -like '*Volume{*}*' } | Select-Object -First 1
-                    if ($guid) { $volume.volume_id = [string]$guid }
                     $volume.is_usb = [int]$disk.BusType -eq 7
                     $volume.is_system = [bool]$disk.IsSystem -or [bool]$disk.IsBoot -or $volume.is_system
                     $volume.read_only = [bool]$disk.IsReadOnly -or [bool]$partition.IsReadOnly -or $volume.read_only
+                    if ($volume.is_usb -and -not $volume.is_system -and -not $volume.read_only) {
+                        $guid = $partition.AccessPaths | Where-Object { $_ -like '*Volume{*}*' } | Select-Object -First 1
+                        if ($guid) { $volume.volume_id = [string]$guid }
+                    }
                 }
             }
         }

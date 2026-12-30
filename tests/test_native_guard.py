@@ -2,10 +2,10 @@
 import json
 import os
 import shutil
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 SHELL = "powershell.exe" if os.name == "nt" else shutil.which("pwsh")
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,7 +66,7 @@ class NativeGuardTests(unittest.TestCase):
             completed = subprocess.run(
                 [SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                  str(script), str(ROOT / "native" / "optical.ps1"), str(root / "files")],
-                capture_output=True, text=True, encoding="utf-8-sig", errors="replace", timeout=30,
+                check=False, capture_output=True, text=True, encoding="utf-8-sig", errors="replace", timeout=30,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         self.assertEqual(completed.returncode, 0, completed.stderr)

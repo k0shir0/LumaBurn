@@ -1,19 +1,19 @@
 """LumaBurn's media planner and encoder. Only the Python standard library."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from functools import lru_cache
-import tempfile
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from functools import lru_cache
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 DVD_BYTES = 4_700_000_000
@@ -77,7 +77,7 @@ def probe(path: Path) -> dict:
         result["error"] = "FFprobe is missing. Install FFmpeg to inspect media."
         return result
     try:
-        completed = subprocess.run([executable, "-v", "error", "-threads", "1", "-protocol_whitelist", "file,pipe,crypto,data", "-show_format", "-show_streams", "-of", "json", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45, creationflags=process_flags())
+        completed = subprocess.run([executable, "-v", "error", "-threads", "1", "-protocol_whitelist", "file,pipe,crypto,data", "-show_format", "-show_streams", "-of", "json", str(path)], check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45, creationflags=process_flags())
         if completed.returncode:
             result["error"] = "Not recognized as playable media. Original-file presets can still copy it."
             return result
@@ -101,13 +101,15 @@ def probe(path: Path) -> dict:
 
 def clean_name(name: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .")
-    if not name or name.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
-        name = "media_" + name
-    suffix = Path(name).suffix
-    if suffix and len(suffix) < 150:
-        stem = name[:-len(suffix)][:150 - len(suffix)].rstrip(" .")
-        return (stem or "_") + suffix
-    return name[:150].rstrip(" .") or "media"
+    def shorten(value):
+        suffix = Path(value).suffix
+        if suffix and len(suffix) < 150:
+            stem = value[:-len(suffix)][:150 - len(suffix)].rstrip(" .")
+            return (stem or "_") + suffix
+        return value[:150].rstrip(" .") or "media_"
+
+    cleaned = shorten(name)
+    return shorten("media_" + name) if PureWindowsPath(cleaned).is_reserved() else cleaned
 
 
 DVD_MEDIA_TYPES = {5, 6, 7, 8, 9, 10, 11, 13}
@@ -194,7 +196,7 @@ def _plan(request, files, devices, tool_errors):
     if request.get("performance", "gentle") not in {"gentle", "full"}:
         raise ValueError("Choose gentle or full performance.")
     if not isinstance(request.get("label", "LUMABURN"), str):
-        raise ValueError("The disc label must be text.")
+        raise TypeError("The disc label must be text.")
     errors, notes = tool_errors.copy(), []
     if request.get("action") == "burn" and preset not in {"dvd-video", "data-disc"}:
         errors.append("Burning requires the DVD player or Data DVD preset.")

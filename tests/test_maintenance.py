@@ -17,7 +17,7 @@ class MaintenanceTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
-        self.enterContext(patch.multiple(server, LOCAL=self.root, FILES={}, RETIRED_UPLOADS={},
+        self.enterContext(patch.multiple(server, LOCAL=self.root, FILES={}, RETIRED_UPLOADS={}, PENDING_UPLOADS=set(),
                                          CURRENT_JOB=None, DEVICES={}, QUEUE_REVISION=0))
         self.native = self.enterContext(patch.object(server, "native"))
 
@@ -113,19 +113,49 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_usb_identity_and_fresh_preflight(self):
         root = PureWindowsPath("G:/")
-        volume = {"letter": "G:", "volume_id": "first", "is_usb": True, "read_only": False,
-                      "drive_type": 3, "filesystem": "exFAT", "label": "Movies"}
+        volume_id = "\\\\?\\Volume{" + str(uuid.uuid4()) + "}\\"
+        volume = {"letter": "G:", "volume_id": volume_id, "is_usb": True, "read_only": False,
+                  "drive_type": 3, "filesystem": "exFAT", "label": "Movies"}
         server.DEVICES = {"volumes": [volume]}
-        server.validate_usb(root, "first", server.DEVICES)
+        self.assertIs(server.validate_usb(root, volume_id, server.DEVICES), volume)
         with self.assertRaises(ValueError):
-            server.validate_usb(root, "first", {"volumes": [dict(volume, volume_id="second")]})
+            server.validate_usb(root, volume_id, {"volumes": [dict(volume, volume_id="second")]})
+        with self.assertRaises(ValueError):
+            server.validate_usb(root, "G:/", {"volumes": [dict(volume, volume_id="G:/")]})
         self.native.return_value = {"volumes": []}
         output = self.root / "absent"
-        job = server.Job({"preset": "usb-original", "output_dir": str(output), "volume_id": "first"}, [self.admit()])
+        job = server.Job({"preset": "usb-original", "output_dir": str(output), "volume_id": volume_id}, [self.admit()])
         job.run()
         self.native.assert_called_once()
         self.assertEqual(job.data["state"], "failed")
         self.assertFalse(output.exists())
+
+    def test_usb_writes_to_the_validated_volume_even_if_the_display_path_changes(self):
+        letter = self.root / "drive-letter"
+        letter.mkdir()
+        volume_root = self.root / "selected-volume"
+        volume_root.mkdir()
+        volume = {"volume_id": str(volume_root), "filesystem": "exFAT"}
+        self.native.return_value = {"volumes": [volume]}
+        request = {"preset": "usb-original", "output_dir": str(letter), "volume_id": "selected"}
+        job = server.Job(request, [self.admit(size=3)])
+        with patch.object(server, "validate_usb", return_value=volume):
+            job.run()
+        self.assertEqual(job.data["state"], "completed", job.data["error"])
+        self.assertEqual(job.output_path.parent, volume_root)
+        self.assertEqual((job.output_path / "media" / "01_source.bin").read_bytes(), b"xxx")
+        self.assertEqual(list(letter.iterdir()), [])
+        # The same path can now refer to a folder on an unrelated volume.
+        display_path = Path(job.data["output_dir"])
+        display_path.mkdir()
+        server.CURRENT_JOB = job
+        handler = Mock(path="/api/open-output", read_json=Mock(return_value={}))
+        with patch.object(os, "startfile", create=True) as open_folder:
+            server.Handler.do_POST(handler)
+        open_folder.assert_not_called()
+        handler.json.assert_called_once_with(
+            {"error": "The output drive changed. Reconnect it before opening the folder."}, 400
+        )
 
     def test_plans_use_independent_budgets(self):
         file = {"size": 1_000_000_000, "duration": 0}
@@ -166,6 +196,11 @@ class MaintenanceTests(unittest.TestCase):
     def test_long_suffix_and_environment_fallback(self):
         self.assertEqual(media.clean_name("a" * 151 + ".mp4"), "a" * 146 + ".mp4")
         self.assertEqual(media.clean_name("a" * 145 + "  abcde.mp4"), "a" * 145 + ".mp4")
+        for name in ("CON .mp4", "COM\u00b9.txt", "LPT\u00b3.mp3", "CON" + " " * 160 + "a.mp4"):
+            cleaned = media.clean_name(name)
+            self.assertFalse(PureWindowsPath(cleaned).is_reserved(), cleaned)
+            self.assertEqual(Path(cleaned).suffix, Path(name).suffix)
+            self.assertLessEqual(len(cleaned), 150)
         with patch.dict(os.environ, {}, clear=True), patch("shutil.which", return_value=None), \
                 patch.object(Path, "is_file", lambda path: not path.is_absolute()):
             self.assertIsNone(media.tool_path("dvdauthor"))
@@ -188,9 +223,23 @@ class MaintenanceTests(unittest.TestCase):
     def test_response_loss_retry_and_idle_cleanup(self):
         handler = Mock(headers={"Content-Length": "3", "X-Upload-Id": str(uuid.uuid4()),
                                 "X-File-Name": "movie.mp4"}, rfile=io.BytesIO(b"abc"))
+        status = Mock(path="/api/uploads/" + handler.headers["X-Upload-Id"])
+        add_file = server.add_file
+
+        def inspect(*args, **kwargs):
+            server.Handler.do_GET(status)
+            status.json.assert_called_once_with({"committed": False, "pending": True})
+            with self.assertRaisesRegex(ValueError, "still being processed"):
+                server.Handler.upload(handler)
+            return add_file(*args, **kwargs)
+
         handler.json.side_effect = BrokenPipeError
-        with patch.object(media, "tool_path", return_value=None), self.assertRaises(BrokenPipeError):
+        with patch.object(media, "tool_path", return_value=None), \
+                patch.object(server, "add_file", side_effect=inspect), self.assertRaises(BrokenPipeError):
             server.Handler.upload(handler)
+        status.json.reset_mock()
+        server.Handler.do_GET(status)
+        status.json.assert_called_once_with({"committed": True, "pending": False})
         handler.json.side_effect = None
         server.Handler.upload(handler)
         self.assertEqual(len(server.FILES), 1)
@@ -223,6 +272,7 @@ class MaintenanceTests(unittest.TestCase):
         staged.write_bytes(b"new contents")
         self.assertEqual(server.cleanup_uploads(), 0)
         self.assertEqual(staged.read_bytes(), b"new contents")
+        self.assertEqual(server.snapshot()["retired_uploads"], 0)
 
     def test_monitor_stops_probing_after_ui_disconnects(self):
         stop = Mock()

@@ -209,5 +209,12 @@ run(`
     assert.equal(run('selectedFiles().at(-1).id'), 'ok');
     assert.equal(element('file-list').children[0].children[0].checked, false);
   }
+  run('state={files:[],loads:0};let reconciliations=0;');
+  context.setTimeout = (callback) => { callback(); return 0; };
+  run('api=async()=>++reconciliations===1 ? {pending:true} : {committed:true};');
+  await run('uploadFiles([{fail:true}])');
+  assert.equal(run('reconciliations'), 2);
+  assert.equal(run('state.lastError'), undefined);
+  assert.equal(run('state.loads'), 1);
   console.log('PASS: USB identity, independent readiness, archive capabilities and batched partial uploads');
 })().catch(error => { console.error(error); process.exitCode = 1; });
